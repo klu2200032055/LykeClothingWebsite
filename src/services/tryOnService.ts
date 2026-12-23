@@ -15,6 +15,266 @@ export interface TryOnConnectionConfig {
   customGpuToken?: string;
 }
 
+export type TryOnErrorCode =
+  | 'QUOTA_EXHAUSTED'
+  | 'QUEUE_BUSY'
+  | 'SPACE_UNAVAILABLE'
+  | 'AUTH_FAILED'
+  | 'TIMEOUT'
+  | 'NETWORK_ERROR'
+  | 'RESULT_DOWNLOAD_FAILED'
+  | 'INVALID_INPUT'
+  | 'DUPLICATE_REQUEST'
+  | 'PROD_PROXY_REQUIRED'
+  | 'UNKNOWN_INFERENCE_ERROR';
+
+export interface TryOnErrorInfo {
+  code: TryOnErrorCode;
+  title: string;
+  message: string;
+  hint: string;
+  httpStatus?: number;
+  retryable: boolean;
+  retryAfterSeconds?: number;
+}
+
+class TryOnStructuredError extends Error {
+  readonly code: TryOnErrorCode;
+  readonly httpStatus?: number;
+  readonly retryable: boolean;
+  readonly retryAfterSeconds?: number;
+
+  constructor(
+    code: TryOnErrorCode,
+    message: string,
+    opts?: { httpStatus?: number; retryable?: boolean; retryAfterSeconds?: number }
+  ) {
+    super(message);
+    this.name = 'TryOnStructuredError';
+    this.code = code;
+    this.httpStatus = opts?.httpStatus;
+    this.retryable = opts?.retryable ?? false;
+    this.retryAfterSeconds = opts?.retryAfterSeconds;
+  }
+}
+
+export function getTryOnErrorMeta(code?: TryOnErrorCode | string): {
+  title: string;
+  hint: string;
+} {
+  switch (code) {
+    case 'QUOTA_EXHAUSTED':
+      return {
+        title: 'Hugging Face GPU Quota Reached',
+        hint: 'Hugging Face has temporarily limited further ZeroGPU usage. Retrying immediately may not help — wait for your quota window to reset (or try again later).',
+      };
+    case 'QUEUE_BUSY':
+      return {
+        title: 'ZeroGPU Queue Busy',
+        hint: 'The shared Hugging Face A10G queue is temporarily overloaded. Wait 15–30 seconds and click Retry.',
+      };
+    case 'SPACE_UNAVAILABLE':
+      return {
+        title: 'Hugging Face Space Unavailable',
+        hint: 'The official Space appears to be sleeping, restarting, or temporarily unreachable. Open the Space status page briefly, then retry.',
+      };
+    case 'AUTH_FAILED':
+      return {
+        title: 'Hugging Face Authentication Failed',
+        hint: 'Check your server-side HF_TOKEN in .env (or Supabase Edge Function secrets) and restart the server after updating it.',
+      };
+    case 'TIMEOUT':
+      return {
+        title: 'Inference Request Timed Out',
+        hint: 'The ZeroGPU queue took longer than expected to respond. Check the Space status and retry once when the queue eases.',
+      };
+    case 'NETWORK_ERROR':
+      return {
+        title: 'Network Connection Error',
+        hint: 'Could not reach the server proxy or Hugging Face. Check your internet connection and retry.',
+      };
+    case 'RESULT_DOWNLOAD_FAILED':
+      return {
+        title: 'Result Download Failed',
+        hint: 'The model may have finished generating, but fetching the output image failed. Please retry.',
+      };
+    case 'DUPLICATE_REQUEST':
+      return {
+        title: 'Request Already Running',
+        hint: 'Wait for the current AI Try-On request to finish before starting another one.',
+      };
+    case 'PROD_PROXY_REQUIRED':
+      return {
+        title: 'Server Proxy Required',
+        hint: 'Configure Supabase and deploy supabase/functions/ai-try-on with your HF_TOKEN secret for live production inference.',
+      };
+    case 'INVALID_INPUT':
+      return {
+        title: 'Invalid Input Image',
+        hint: 'Ensure both the person/model image and garment image are valid non-empty photos.',
+      };
+    default:
+      return {
+        title: 'Unspecified Inference Error',
+        hint: 'Hugging Face did not include a specific error reason. This may be a transient queue reset, an internal Space exception, or a temporary GPU limit.',
+      };
+  }
+}
+
+function sanitizeErrorText(raw: string): string {
+  return (raw || '')
+    .replace(/hf_[A-Za-z0-9]{10,}/g, '[redacted-token]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
+    .trim();
+}
+
+function parseRetryAfter(headerVal: string | null): number | undefined {
+  if (!headerVal) return undefined;
+  const num = Number(headerVal.trim());
+  if (Number.isFinite(num) && num > 0 && num < 86400) return Math.round(num);
+  const dt = Date.parse(headerVal);
+  if (!Number.isNaN(dt)) {
+    const secs = Math.round((dt - Date.now()) / 1000);
+    if (secs > 0 && secs < 86400) return secs;
+  }
+  return undefined;
+}
+
+/**
+ * Classifies actual Hugging Face HTTP / Gradio SSE errors honestly.
+ * Never blames "unauthenticated quota" when the cause is unknown or the user is authenticated.
+ */
+function classifyHfError(
+  rawMessage: string,
+  opts?: { httpStatus?: number; retryAfterSeconds?: number; authenticated?: boolean; stage?: string }
+): TryOnStructuredError {
+  const cleaned = sanitizeErrorText(rawMessage);
+  const lower = cleaned.toLowerCase();
+  const status = opts?.httpStatus;
+  const retryAfter = opts?.retryAfterSeconds;
+
+  // 1) Explicit Authentication errors
+  if (
+    status === 401 ||
+    status === 403 ||
+    lower.includes('invalid token') ||
+    lower.includes('unauthorized') ||
+    lower.includes('authentication failed') ||
+    lower.includes('bad credentials')
+  ) {
+    return new TryOnStructuredError(
+      'AUTH_FAILED',
+      cleaned
+        ? `Hugging Face rejected authentication${status ? ` (HTTP ${status})` : ''}: ${cleaned}`
+        : `Hugging Face rejected authentication${status ? ` (HTTP ${status})` : ''}. Verify your server-side HF_TOKEN and restart the server.`,
+      { httpStatus: status, retryable: false }
+    );
+  }
+
+  // 2) Explicit ZeroGPU Quota / Rate Limit errors
+  if (
+    status === 429 ||
+    lower.includes('quota') ||
+    lower.includes('exceeded your') ||
+    lower.includes('rate limit') ||
+    lower.includes('daily limit') ||
+    lower.includes('gpu duration') ||
+    lower.includes('free gpu')
+  ) {
+    const who = opts?.authenticated
+      ? 'your authenticated Hugging Face account'
+      : 'this connection';
+    const waitNote = retryAfter
+      ? ` Suggested wait: ~${retryAfter >= 60 ? `${Math.ceil(retryAfter / 60)} min` : `${retryAfter}s`}.`
+      : '';
+    return new TryOnStructuredError(
+      'QUOTA_EXHAUSTED',
+      `Hugging Face has limited further ZeroGPU usage for ${who}.${cleaned && cleaned !== 'null' ? ` (${cleaned})` : ''}${waitNote} Retrying immediately may not help.`,
+      { httpStatus: status, retryable: false, retryAfterSeconds: retryAfter }
+    );
+  }
+
+  // 3) Queue overload / full / busy
+  if (
+    lower.includes('queue is full') ||
+    lower.includes('queue full') ||
+    lower.includes('capacity') ||
+    lower.includes('overloaded') ||
+    lower.includes('too many concurrent') ||
+    lower.includes('currently busy')
+  ) {
+    return new TryOnStructuredError(
+      'QUEUE_BUSY',
+      `The shared Hugging Face ZeroGPU queue is currently busy${cleaned ? `: ${cleaned}` : '.'} Wait briefly and click Retry.`,
+      { httpStatus: status, retryable: true, retryAfterSeconds: retryAfter ?? 20 }
+    );
+  }
+
+  // 4) Space sleeping / restarting / proxy upstream down
+  if (
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    lower.includes('sleeping') ||
+    lower.includes('paused') ||
+    lower.includes('restarting') ||
+    lower.includes('building') ||
+    lower.includes('upstream_proxy_error') ||
+    lower.includes('space is not running')
+  ) {
+    return new TryOnStructuredError(
+      'SPACE_UNAVAILABLE',
+      `The official Hugging Face Space is temporarily unavailable${status ? ` (HTTP ${status})` : ''}${cleaned ? `: ${cleaned}` : '.'} It may be sleeping or restarting.`,
+      { httpStatus: status, retryable: true, retryAfterSeconds: retryAfter ?? 15 }
+    );
+  }
+
+  // 5) Timeout
+  if (lower.includes('timed out') || lower.includes('timeout') || lower.includes('aborted')) {
+    return new TryOnStructuredError(
+      'TIMEOUT',
+      cleaned || 'Timed out waiting for Hugging Face ZeroGPU to finish inference. Please retry later.',
+      { httpStatus: status, retryable: false }
+    );
+  }
+
+  // 6) Network error
+  if (
+    lower.includes('failed to fetch') ||
+    lower.includes('networkerror') ||
+    lower.includes('network request failed') ||
+    lower.includes('err_network')
+  ) {
+    return new TryOnStructuredError(
+      'NETWORK_ERROR',
+      'Network failure reaching the local proxy or Hugging Face Space. Check your connection and retry.',
+      { httpStatus: status, retryable: true }
+    );
+  }
+
+  // 7) Empty / null / unspecified Gradio SSE error — stay strictly honest!
+  if (!cleaned || cleaned === 'null' || cleaned === 'undefined' || cleaned === '{}') {
+    const context = opts?.stage ? ` during ${opts.stage}` : '';
+    const authNote = opts?.authenticated
+      ? ' Your server-side HF_TOKEN is authenticated, so this empty response does not indicate a missing token.'
+      : '';
+    return new TryOnStructuredError(
+      'UNKNOWN_INFERENCE_ERROR',
+      `Hugging Face returned an empty error payload${context} (no diagnostic message was provided by the Space).${authNote} Possible causes include a transient queue reset, an internal Space runtime error, or a temporary ZeroGPU usage limit.`,
+      { httpStatus: status, retryable: false }
+    );
+  }
+
+  return new TryOnStructuredError(
+    'UNKNOWN_INFERENCE_ERROR',
+    `Hugging Face inference failed${status ? ` (HTTP ${status})` : ''}: ${cleaned}`,
+    { httpStatus: status, retryable: false }
+  );
+}
+
+// Module-level synchronous guard to prevent duplicate simultaneous ZeroGPU requests
+let activeFreeInferenceInFlight = false;
+
 export interface HfSpaceStatus {
   reachable: boolean;
   stage: string;
@@ -23,6 +283,10 @@ export interface HfSpaceStatus {
   endpointName: string;
   checkedAt: string;
   message: string;
+  tokenConfigured?: boolean;
+  authenticated?: boolean;
+  accountTier?: 'free' | 'pro' | 'unauthenticated' | 'unknown';
+  authMessage?: string;
 }
 
 const CONFIG_SESSION_KEY = 'lykhe_vton_config_v2';
@@ -74,10 +338,29 @@ export async function testHuggingFaceConnection(): Promise<HfSpaceStatus> {
     };
   }
   try {
-    const [metaRes, infoRes] = await Promise.all([
+    const [metaRes, infoRes, authRes] = await Promise.all([
       fetch('/api/hf-meta', { signal: AbortSignal.timeout(12000) }),
       fetch('/api/hf-vton/gradio_api/info', { signal: AbortSignal.timeout(12000) }),
+      fetch('/api/hf-auth-check', { signal: AbortSignal.timeout(10000) }).catch(() => null),
     ]);
+
+    let tokenConfigured: boolean | undefined;
+    let authenticated: boolean | undefined;
+    let accountTier: HfSpaceStatus['accountTier'];
+    let authMessage: string | undefined;
+
+    if (authRes && authRes.ok) {
+      const authJson = (await authRes.json().catch(() => ({}))) as {
+        tokenConfigured?: boolean;
+        authenticated?: boolean;
+        accountTier?: HfSpaceStatus['accountTier'];
+        message?: string;
+      };
+      tokenConfigured = authJson.tokenConfigured;
+      authenticated = authJson.authenticated;
+      accountTier = authJson.accountTier;
+      authMessage = authJson.message;
+    }
 
     let stage = 'UNKNOWN';
     let hardware = 'zero-a10g';
@@ -87,6 +370,8 @@ export async function testHuggingFaceConnection(): Promise<HfSpaceStatus> {
       };
       stage = meta.runtime?.stage || 'UNKNOWN';
       hardware = meta.runtime?.hardware?.current || 'unknown';
+    } else if (metaRes.status === 401 || metaRes.status === 403) {
+      stage = 'AUTH_ERROR';
     }
 
     let endpointVerified = false;
@@ -97,7 +382,23 @@ export async function testHuggingFaceConnection(): Promise<HfSpaceStatus> {
       endpointVerified = Boolean(info.named_endpoints?.[HF_SPACE_ENDPOINT]);
     }
 
-    if (stage === 'SLEEPING' || stage === 'PAUSED') {
+    if (tokenConfigured && authenticated === false) {
+      return {
+        reachable: metaRes.ok || infoRes.ok,
+        stage,
+        hardware,
+        endpointVerified,
+        endpointName: HF_SPACE_ENDPOINT,
+        checkedAt,
+        tokenConfigured,
+        authenticated,
+        accountTier,
+        authMessage,
+        message: authMessage || 'Server-side HF_TOKEN could not be authenticated with Hugging Face.',
+      };
+    }
+
+    if (stage === 'SLEEPING' || stage === 'PAUSED' || stage === 'BUILDING' || stage === 'RUNTIME_ERROR') {
       return {
         reachable: true,
         stage,
@@ -105,7 +406,11 @@ export async function testHuggingFaceConnection(): Promise<HfSpaceStatus> {
         endpointVerified,
         endpointName: HF_SPACE_ENDPOINT,
         checkedAt,
-        message: `Space is currently ${stage.toLowerCase()}. Open the official Space briefly to wake it up, then retry.`,
+        tokenConfigured,
+        authenticated,
+        accountTier,
+        authMessage,
+        message: `Space is currently ${stage.toLowerCase()}. Open the official Space briefly to wake or check it, then retry.`,
       };
     }
 
@@ -117,7 +422,11 @@ export async function testHuggingFaceConnection(): Promise<HfSpaceStatus> {
         endpointVerified: false,
         endpointName: HF_SPACE_ENDPOINT,
         checkedAt,
-        message: 'Connected to Hugging Face, but could not verify the /try_on Gradio endpoint right now.',
+        tokenConfigured,
+        authenticated,
+        accountTier,
+        authMessage,
+        message: `Connected to Hugging Face (Space HTTP ${metaRes.status}, API HTTP ${infoRes.status}), but could not verify the /try_on Gradio endpoint right now.`,
       };
     }
 
@@ -128,7 +437,15 @@ export async function testHuggingFaceConnection(): Promise<HfSpaceStatus> {
       endpointVerified: true,
       endpointName: HF_SPACE_ENDPOINT,
       checkedAt,
-      message: `Connected to official FASHN VTON 1.5 Space (${stage} · ${hardware}). Ready for free inference.`,
+      tokenConfigured,
+      authenticated,
+      accountTier,
+      authMessage,
+      message: `Connected to official FASHN VTON 1.5 Space (${stage} · ${hardware}). ${
+        authenticated
+          ? `Server-side HF_TOKEN active (${accountTier === 'pro' ? 'Pro' : 'Free'} tier — subject to HF ZeroGPU limits).`
+          : 'Running unauthenticated (shared IP limits).'
+      }`,
     };
   } catch (err) {
     return {
@@ -150,13 +467,17 @@ export interface TryOnResultResponse {
   job: TryOnJob;
   resultUrl?: string;
   error?: string;
-  code?: string;
+  code?: TryOnErrorCode | string;
+  retryable?: boolean;
+  retryAfterSeconds?: number;
 }
 
 export interface TryOnProgressUpdate {
   phase: 'encoding' | 'uploading' | 'queued' | 'generating' | 'downloading' | 'completed';
   message: string;
   percent: number;
+  queuePosition?: number;
+  etaSeconds?: number;
 }
 
 async function dataUrlToBlob(dataUrl: string): Promise<Blob> {
@@ -229,48 +550,179 @@ export async function cropPhotoDataUrl(
 }
 
 /**
- * Uploads a single image to Gradio 5's `/gradio_api/upload` endpoint and returns a FileData dict.
+ * Uploads a single image to Gradio's `/gradio_api/upload` endpoint and returns a FileData dict.
+ * Uses a single transient retry ONLY for 502/503/504 or momentary network resets.
  */
-async function uploadImageToGradio(blob: Blob, filename: string) {
-  const form = new FormData();
-  form.append('files', blob, filename);
-
-  const res = await fetch('/api/hf-vton/gradio_api/upload', {
-    method: 'POST',
-    body: form,
-    signal: AbortSignal.timeout(45000),
-  });
-
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(`Image upload to Hugging Face failed (HTTP ${res.status}): ${errText || 'Unknown error'}`);
-  }
-
-  const paths = (await res.json()) as string[];
-  const path = paths[0];
-  if (!path) throw new Error('Hugging Face upload did not return a file path.');
-
-  return {
-    path,
-    url: `${HF_SPACE_HOST}/gradio_api/file=${path}`,
-    size: blob.size,
-    orig_name: filename,
-    mime_type: blob.type || 'image/jpeg',
-    is_stream: false,
-    meta: { _type: 'gradio.FileData' },
+async function uploadImageToGradio(blob: Blob, filename: string, authenticated?: boolean) {
+  const attemptUpload = async () => {
+    const form = new FormData();
+    form.append('files', blob, filename);
+    const res = await fetch('/api/hf-vton/gradio_api/upload', {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(45000),
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw classifyHfError(errText, {
+        httpStatus: res.status,
+        retryAfterSeconds: parseRetryAfter(res.headers.get('retry-after')),
+        authenticated,
+        stage: 'image upload',
+      });
+    }
+    const paths = (await res.json()) as string[];
+    const path = paths?.[0];
+    if (!path) {
+      throw new TryOnStructuredError(
+        'UNKNOWN_INFERENCE_ERROR',
+        'Hugging Face upload succeeded but did not return a file path.'
+      );
+    }
+    return {
+      path,
+      url: `${HF_SPACE_HOST}/gradio_api/file=${path}`,
+      size: blob.size,
+      orig_name: filename,
+      mime_type: blob.type || 'image/jpeg',
+      is_stream: false,
+      meta: { _type: 'gradio.FileData' },
+    };
   };
+
+  try {
+    return await attemptUpload();
+  } catch (err) {
+    // Only auto-retry transient upstream proxy/network glitches on upload (never quota/auth)
+    const isTransient =
+      err instanceof TryOnStructuredError &&
+      (err.code === 'SPACE_UNAVAILABLE' || err.code === 'NETWORK_ERROR') &&
+      err.httpStatus !== 429;
+    if (isTransient) {
+      await new Promise((r) => setTimeout(r, 1500));
+      return await attemptUpload();
+    }
+    throw err;
+  }
 }
 
 /**
- * Parses Gradio 5 SSE stream (`event: complete | error | heartbeat | generating`).
+ * Extracts human-readable diagnostic text from a Gradio SSE error payload.
+ */
+function extractSseErrorMessage(payloadStr: string): string {
+  const trimmed = (payloadStr || '').trim();
+  if (!trimmed || trimmed === 'null' || trimmed === 'undefined') return '';
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed == null) return '';
+    if (typeof parsed === 'string') return parsed;
+    if (typeof parsed === 'object') {
+      const obj = parsed as Record<string, unknown>;
+      const candidate =
+        obj.error || obj.message || obj.title || obj.detail || obj.msg || obj.status_message;
+      if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+      const serialized = JSON.stringify(parsed);
+      return serialized === '{}' ? '' : serialized;
+    }
+    return String(parsed);
+  } catch {
+    return trimmed;
+  }
+}
+
+/**
+ * Parses Gradio 5/6 SSE streams accurately:
+ * - Resets `currentEvent` on every blank line (`\n\n`) per the SSE spec
+ * - Buffers multiline `data:` fields
+ * - Surfaces queue position (`rank`) and ETA (`rank_eta`) when emitted
  */
 async function readGradioSseResult(
   eventId: string,
   onProgress?: (update: TryOnProgressUpdate) => void,
-  timeoutMs = 150000
+  opts?: { timeoutMs?: number; authenticated?: boolean }
 ): Promise<{ path?: string; url?: string }> {
+  const timeoutMs = opts?.timeoutMs ?? 150000;
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  const handleSseBlock = (
+    eventName: string,
+    dataLines: string[]
+  ): { done: true; file: { path?: string; url?: string } } | { done: false } => {
+    const payloadStr = dataLines.join('\n').trim();
+
+    if (eventName === 'error') {
+      const msg = extractSseErrorMessage(payloadStr);
+      throw classifyHfError(msg, {
+        authenticated: opts?.authenticated,
+        stage: 'SSE inference stream',
+      });
+    }
+
+    if (eventName === 'queue_full') {
+      throw classifyHfError('Queue is full', {
+        authenticated: opts?.authenticated,
+        stage: 'ZeroGPU queue',
+      });
+    }
+
+    if (eventName === 'generating' || eventName === 'process_starts') {
+      onProgress?.({
+        phase: 'generating',
+        message: 'ZeroGPU A10G is synthesizing your virtual try-on...',
+        percent: 68,
+      });
+      return { done: false };
+    }
+
+    if (eventName === 'estimation') {
+      try {
+        const info = JSON.parse(payloadStr) as { rank?: number; rank_eta?: number; queue_size?: number };
+        const pos = typeof info.rank === 'number' ? info.rank + 1 : undefined;
+        const eta = typeof info.rank_eta === 'number' && info.rank_eta > 0 ? Math.round(info.rank_eta) : undefined;
+        const parts: string[] = [];
+        if (pos) parts.push(`Queue position #${pos}${info.queue_size ? ` of ${info.queue_size}` : ''}`);
+        if (eta) parts.push(`~${eta}s est.`);
+        onProgress?.({
+          phase: 'queued',
+          message: parts.length ? parts.join(' · ') : 'Waiting in free Hugging Face ZeroGPU queue...',
+          percent: 48,
+          queuePosition: pos,
+          etaSeconds: eta,
+        });
+      } catch {
+        onProgress?.({
+          phase: 'queued',
+          message: 'Waiting in free Hugging Face ZeroGPU queue...',
+          percent: 45,
+        });
+      }
+      return { done: false };
+    }
+
+    if (eventName === 'heartbeat') {
+      onProgress?.({
+        phase: 'queued',
+        message: 'Waiting in free Hugging Face ZeroGPU queue...',
+        percent: 50,
+      });
+      return { done: false };
+    }
+
+    if (eventName === 'complete') {
+      const parsed = JSON.parse(payloadStr || '[]') as Array<{ path?: string; url?: string } | null>;
+      const first = parsed?.[0];
+      if (!first || (!first.path && !first.url)) {
+        throw new TryOnStructuredError(
+          'UNKNOWN_INFERENCE_ERROR',
+          'Hugging Face completed the job without returning a generated image.'
+        );
+      }
+      return { done: true, file: first };
+    }
+
+    return { done: false };
+  };
 
   try {
     const res = await fetch(`/api/hf-vton/gradio_api/call/try_on/${eventId}`, {
@@ -280,98 +732,76 @@ async function readGradioSseResult(
     });
 
     if (!res.ok || !res.body) {
-      throw new Error(`Could not subscribe to Hugging Face queue stream (HTTP ${res.status}).`);
+      const errText = await res.text().catch(() => '');
+      throw classifyHfError(errText || `Queue stream HTTP ${res.status}`, {
+        httpStatus: res.status,
+        retryAfterSeconds: parseRetryAfter(res.headers.get('retry-after')),
+        authenticated: opts?.authenticated,
+        stage: 'SSE subscription',
+      });
     }
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
     let currentEvent = 'message';
+    let dataLines: string[] = [];
 
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
 
-      const lines = buffer.split('\n');
+      const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() ?? '';
 
       for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line) continue;
-
-        if (line.startsWith('event:')) {
-          currentEvent = line.slice(6).trim();
-          if (currentEvent === 'generating') {
-            onProgress?.({
-              phase: 'generating',
-              message: 'ZeroGPU A10G is synthesizing your virtual try-on...',
-              percent: 68,
-            });
-          } else if (currentEvent === 'heartbeat') {
-            onProgress?.({
-              phase: 'queued',
-              message: 'Waiting in free Hugging Face ZeroGPU queue...',
-              percent: 45,
-            });
+        if (rawLine === '') {
+          // Blank line terminates an SSE event block — process & reset state!
+          if (currentEvent !== 'message' || dataLines.length > 0) {
+            const outcome = handleSseBlock(currentEvent, dataLines);
+            if (outcome.done) return outcome.file;
           }
+          currentEvent = 'message';
+          dataLines = [];
           continue;
         }
-
-        if (line.startsWith('data:')) {
-          const payloadStr = line.slice(5).trim();
-          if (currentEvent === 'error') {
-            let msg = payloadStr;
-            try {
-              const parsed = JSON.parse(payloadStr);
-              msg = parsed?.error || parsed?.message || JSON.stringify(parsed);
-            } catch {
-              // keep raw string
-            }
-            throw new Error(formatFriendlyHfError(msg));
-          }
-
-          if (currentEvent === 'complete') {
-            const parsed = JSON.parse(payloadStr) as Array<{ path?: string; url?: string } | null>;
-            const first = parsed?.[0];
-            if (!first || (!first.path && !first.url)) {
-              throw new Error('Model completed without returning a generated image.');
-            }
-            return first;
-          }
+        if (rawLine.startsWith(':')) continue; // SSE comment
+        if (rawLine.startsWith('event:')) {
+          currentEvent = rawLine.slice(6).trim();
+        } else if (rawLine.startsWith('data:')) {
+          dataLines.push(rawLine.slice(5).trimStart());
         }
       }
     }
 
-    throw new Error('Queue stream ended before the model returned a result. Please retry.');
+    // Flush trailing block if stream closed without a final blank line
+    if (currentEvent !== 'message' || dataLines.length > 0) {
+      const outcome = handleSseBlock(currentEvent, dataLines);
+      if (outcome.done) return outcome.file;
+    }
+
+    throw new TryOnStructuredError(
+      'UNKNOWN_INFERENCE_ERROR',
+      'Hugging Face queue stream closed before returning a result. This may be a transient queue reset.',
+      { retryable: false }
+    );
   } catch (err) {
+    if (err instanceof TryOnStructuredError) throw err;
     if (err instanceof DOMException && err.name === 'AbortError') {
-      throw new Error(
-        'Request timed out waiting for the free Hugging Face ZeroGPU queue. Please try again in a moment.'
+      throw new TryOnStructuredError(
+        'TIMEOUT',
+        `Request timed out after ${Math.round(timeoutMs / 1000)}s waiting for the Hugging Face ZeroGPU queue. Try again when the queue is less busy.`,
+        { retryable: false }
       );
     }
-    throw err;
+    throw classifyHfError(err instanceof Error ? err.message : String(err), {
+      authenticated: opts?.authenticated,
+      stage: 'SSE inference stream',
+    });
   } finally {
     window.clearTimeout(timer);
   }
-}
-
-function formatFriendlyHfError(raw: string): string {
-  const cleaned = (raw || '').trim();
-  const lower = cleaned.toLowerCase();
-  if (!cleaned || lower === 'null' || lower === 'undefined') {
-    return 'The free Hugging Face ZeroGPU Space returned an empty error (typically daily unauthenticated GPU quota reached or transient queue reset). Wait briefly and click Retry, or add a free HF_TOKEN in .env (server-side) for higher quota.';
-  }
-  if (lower.includes('quota') || lower.includes('zerogpu')) {
-    return 'Free Hugging Face ZeroGPU daily quota reached for your IP. Retry later or add an optional free HF_TOKEN secret on the server for higher priority.';
-  }
-  if (lower.includes('queue') || lower.includes('capacity') || lower.includes('busy')) {
-    return 'The free Hugging Face GPU queue is currently busy. Please wait a moment and click Retry.';
-  }
-  if (lower.includes('sleeping') || lower.includes('paused')) {
-    return 'The official Hugging Face Space is currently sleeping. Open it briefly to wake it up, then retry.';
-  }
-  return cleaned;
 }
 
 export async function uploadCustomerPhoto(
@@ -512,27 +942,66 @@ export async function createTryOnJob(params: {
     if (import.meta.env.PROD && !isSupabaseConfigured) {
       const msg =
         'Local Vite proxy (/api/hf-vton) is disabled in static production builds. Deploy supabase/functions/ai-try-on with your HF_TOKEN secret for live production try-on.';
-      return { job: { ...baseJob, status: 'failed', errorMessage: msg }, error: msg, code: 'PROD_PROXY_REQUIRED' };
+      return {
+        job: { ...baseJob, status: 'failed', errorMessage: msg },
+        error: msg,
+        code: 'PROD_PROXY_REQUIRED',
+        retryable: false,
+      };
     }
+
+    if (activeFreeInferenceInFlight) {
+      const msg = 'Another AI Try-On request is already running. Please wait for it to finish.';
+      return {
+        job: { ...baseJob, status: 'failed', errorMessage: msg },
+        error: msg,
+        code: 'DUPLICATE_REQUEST',
+        retryable: false,
+      };
+    }
+
+    activeFreeInferenceInFlight = true;
     const startedAt = Date.now();
+    let isAuthenticated: boolean | undefined;
+
     try {
       params.onProgress?.({ phase: 'encoding', message: 'Preparing your 3:4 photo and garment image...', percent: 12 });
+
+      // Check safe server-side auth status in parallel (does not consume ZeroGPU quota or expose token)
+      const authCheckPromise = fetch('/api/hf-auth-check', { signal: AbortSignal.timeout(5000) })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+
       const personDataUrl =
         params.personDataUrlOverride || (await fileToOptimizedDataUrl(params.photo.previewUrl, 1024));
       if (!personDataUrl || !personDataUrl.startsWith('data:image/') || personDataUrl.length < 1000) {
-        throw new Error('Model/person image was empty or invalid. Please re-capture or switch to Studio Portrait mode.');
+        throw new TryOnStructuredError(
+          'INVALID_INPUT',
+          'Model/person image was empty or invalid. Please re-capture or switch to Studio Portrait mode.'
+        );
       }
       const garmentDataUrl = await fileToOptimizedDataUrl(params.garmentImageUrl, 1024);
       if (!garmentDataUrl || !garmentDataUrl.startsWith('data:image/') || garmentDataUrl.length < 1000) {
-        throw new Error('Selected garment photograph could not be loaded for AI Try-On.');
+        throw new TryOnStructuredError(
+          'INVALID_INPUT',
+          'Selected garment photograph could not be loaded for AI Try-On.'
+        );
       }
 
-      const [personBlob, garmentBlob] = await Promise.all([
+      const [personBlob, garmentBlob, authInfo] = await Promise.all([
         dataUrlToBlob(personDataUrl),
         dataUrlToBlob(garmentDataUrl),
+        authCheckPromise,
       ]);
+      if (authInfo && typeof authInfo === 'object') {
+        isAuthenticated = Boolean((authInfo as { authenticated?: boolean }).authenticated);
+      }
+
       if (personBlob.size === 0 || garmentBlob.size === 0) {
-        throw new Error('Prepared image payload was empty. Please select another image or retry.');
+        throw new TryOnStructuredError(
+          'INVALID_INPUT',
+          'Prepared image payload was empty. Please select another image or retry.'
+        );
       }
 
       params.onProgress?.({
@@ -542,46 +1011,76 @@ export async function createTryOnJob(params: {
       });
 
       const [personFile, garmentFile] = await Promise.all([
-        uploadImageToGradio(personBlob, 'person.jpg'),
-        uploadImageToGradio(garmentBlob, 'garment.jpg'),
+        uploadImageToGradio(personBlob, 'person.jpg', isAuthenticated),
+        uploadImageToGradio(garmentBlob, 'garment.jpg', isAuthenticated),
       ]);
 
       params.onProgress?.({
         phase: 'queued',
-        message: 'Joining free ZeroGPU A10G queue (/try_on)...',
+        message: 'Joining Hugging Face ZeroGPU A10G queue (/try_on)...',
         percent: 42,
       });
 
-      // Exact verified parameter order from https://fashn-ai-fashn-vton-1-5.hf.space/gradio_api/info
-      const submitRes = await fetch('/api/hf-vton/gradio_api/call/try_on', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: AbortSignal.timeout(30000),
-        body: JSON.stringify({
-          data: [
-            personFile,
-            garmentFile,
-            params.garmentCategory, // Literal['tops', 'bottoms', 'one-pieces']
-            params.garmentPhotoType ?? 'model', // Literal['model', 'flat-lay']
-            params.numTimesteps ?? 30, // Sampling Steps
-            params.guidanceScale ?? 1.5, // Guidance Scale
-            params.seed ?? 42, // Seed
-            params.segmentationFree ?? true, // Segmentation Free
-          ],
-        }),
+      const submitJob = async () => {
+        const res = await fetch('/api/hf-vton/gradio_api/call/try_on', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(30000),
+          body: JSON.stringify({
+            data: [
+              personFile,
+              garmentFile,
+              params.garmentCategory, // Literal['tops', 'bottoms', 'one-pieces']
+              params.garmentPhotoType ?? 'model', // Literal['model', 'flat-lay']
+              params.numTimesteps ?? 30, // Sampling Steps
+              params.guidanceScale ?? 1.5, // Guidance Scale
+              params.seed ?? 42, // Seed
+              params.segmentationFree ?? true, // Segmentation Free
+            ],
+          }),
+        });
+        if (!res.ok) {
+          const errTxt = await res.text().catch(() => '');
+          throw classifyHfError(errTxt, {
+            httpStatus: res.status,
+            retryAfterSeconds: parseRetryAfter(res.headers.get('retry-after')),
+            authenticated: isAuthenticated,
+            stage: 'job submission',
+          });
+        }
+        const json = (await res.json()) as { event_id?: string };
+        if (!json.event_id) {
+          throw new TryOnStructuredError(
+            'UNKNOWN_INFERENCE_ERROR',
+            'Hugging Face Space did not return a queue event_id.'
+          );
+        }
+        return json.event_id;
+      };
+
+      let eventId: string;
+      try {
+        eventId = await submitJob();
+      } catch (err) {
+        // Retry ONLY transient proxy/network glitches during submission (never quota or auth!)
+        const isTransient =
+          err instanceof TryOnStructuredError &&
+          (err.code === 'SPACE_UNAVAILABLE' || err.code === 'NETWORK_ERROR') &&
+          err.httpStatus !== 429;
+        if (!isTransient) throw err;
+        params.onProgress?.({
+          phase: 'queued',
+          message: 'Transient connection issue — retrying submission once...',
+          percent: 44,
+        });
+        await new Promise((r) => setTimeout(r, 1500));
+        eventId = await submitJob();
+      }
+
+      const outputFile = await readGradioSseResult(eventId, params.onProgress, {
+        timeoutMs: 150000,
+        authenticated: isAuthenticated,
       });
-
-      if (!submitRes.ok) {
-        const errTxt = await submitRes.text().catch(() => '');
-        throw new Error(formatFriendlyHfError(`HTTP ${submitRes.status}: ${errTxt}`));
-      }
-
-      const submitJson = (await submitRes.json()) as { event_id?: string };
-      if (!submitJson.event_id) {
-        throw new Error('Hugging Face Space did not return a queue event_id.');
-      }
-
-      const outputFile = await readGradioSseResult(submitJson.event_id, params.onProgress, 150000);
 
       params.onProgress?.({ phase: 'downloading', message: 'Fetching generated try-on photograph...', percent: 90 });
 
@@ -591,18 +1090,29 @@ export async function createTryOnJob(params: {
         : outputFile.url!.replace(HF_SPACE_HOST, '/api/hf-vton');
 
       const imgRes = await fetch(proxiedUrl, { signal: AbortSignal.timeout(30000) });
-      let finalResultUrl = proxiedUrl;
-      if (imgRes.ok) {
-        const outBlob = await imgRes.blob();
-        finalResultUrl = URL.createObjectURL(outBlob);
+      if (!imgRes.ok) {
+        throw new TryOnStructuredError(
+          'RESULT_DOWNLOAD_FAILED',
+          `Inference finished, but downloading the generated image failed (HTTP ${imgRes.status}).`,
+          { httpStatus: imgRes.status, retryable: true }
+        );
       }
+      const outBlob = await imgRes.blob();
+      if (outBlob.size === 0 || (outBlob.type && !outBlob.type.startsWith('image/'))) {
+        throw new TryOnStructuredError(
+          'RESULT_DOWNLOAD_FAILED',
+          'Downloaded try-on output was empty or not a valid image file.',
+          { retryable: true }
+        );
+      }
+      const finalResultUrl = URL.createObjectURL(outBlob);
 
-      params.onProgress?.({ phase: 'completed', message: 'Try-on complete.', percent: 100 });
+      params.onProgress?.({ phase: 'completed', message: 'Result ready.', percent: 100 });
 
       return {
         job: {
           ...baseJob,
-          id: submitJson.event_id,
+          id: eventId,
           status: 'completed',
           resultUrl: finalResultUrl,
           inferenceTimeMs: Date.now() - startedAt,
@@ -610,12 +1120,21 @@ export async function createTryOnJob(params: {
         resultUrl: finalResultUrl,
       };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Hugging Face try-on request failed.';
+      const structured =
+        err instanceof TryOnStructuredError
+          ? err
+          : classifyHfError(err instanceof Error ? err.message : String(err), {
+              authenticated: isAuthenticated,
+            });
       return {
-        job: { ...baseJob, status: 'failed', errorMessage: msg },
-        error: msg,
-        code: 'HF_SPACE_ERROR',
+        job: { ...baseJob, status: 'failed', errorMessage: structured.message },
+        error: structured.message,
+        code: structured.code,
+        retryable: structured.retryable,
+        retryAfterSeconds: structured.retryAfterSeconds,
       };
+    } finally {
+      activeFreeInferenceInFlight = false;
     }
   }
 

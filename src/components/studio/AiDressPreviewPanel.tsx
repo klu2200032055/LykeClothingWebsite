@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -17,11 +17,13 @@ import { formatCurrency } from '../../lib/utils';
 import {
   createTryOnJob,
   type GarmentPhotoType,
+  getTryOnErrorMeta,
   HF_SPACE_ENDPOINT,
   HF_SPACE_OFFICIAL_URL,
   type HfSpaceStatus,
   loadTryOnConfig,
   testHuggingFaceConnection,
+  type TryOnErrorCode,
   type TryOnProgressUpdate,
 } from '../../services/tryOnService';
 import type {
@@ -69,6 +71,7 @@ export function AiDressPreviewPanel({
 
   const [hfStatus, setHfStatus] = useState<HfSpaceStatus | null>(null);
   const [generating, setGenerating] = useState(false);
+  const inFlightRef = useRef(false);
   const [capturingSnapshot, setCapturingSnapshot] = useState(false);
   const [snapshotPreview, setSnapshotPreview] = useState<{
     modelId: string;
@@ -76,7 +79,7 @@ export function AiDressPreviewPanel({
   } | null>(null);
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
   const [progress, setProgress] = useState<TryOnProgressUpdate | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ code?: TryOnErrorCode | string; message: string } | null>(null);
 
   const [previewResult, setPreviewResult] = useState<{
     key: string;
@@ -198,7 +201,8 @@ export function AiDressPreviewPanel({
   }, []);
 
   const handleGenerate = async (regenerate = false) => {
-    if (!targetEntry || !garmentImageUrl) return;
+    if (!targetEntry || !garmentImageUrl || inFlightRef.current) return;
+    inFlightRef.current = true;
     setGenerating(true);
     setError(null);
 
@@ -211,12 +215,13 @@ export function AiDressPreviewPanel({
 
       if (sourceMode === 'canvas') {
         if (!isCanvasReady) {
-          setError(
-            canvasStatus.phase === 'error' || canvasStatus.phase === 'unavailable'
-              ? `${canvasStatus.message}`
-              : `Still ${canvasStatus.phase === 'rendering-frame' ? 'preparing studio capture' : 'loading 3D model'} for ${shortModelName}. Wait a moment for "Ready to capture" or switch to Studio Portrait.`
-          );
-          setGenerating(false);
+          setError({
+            code: canvasStatus.phase === 'error' || canvasStatus.phase === 'unavailable' ? 'INVALID_INPUT' : 'UNKNOWN_INFERENCE_ERROR',
+            message:
+              canvasStatus.phase === 'error' || canvasStatus.phase === 'unavailable'
+                ? `${canvasStatus.message}`
+                : `Still ${canvasStatus.phase === 'rendering-frame' ? 'preparing studio capture' : 'loading 3D model'} for ${shortModelName}. Wait a moment for "Ready to capture" or switch to Studio Portrait.`,
+          });
           return;
         }
 
@@ -227,11 +232,12 @@ export function AiDressPreviewPanel({
         });
         const snap = await onCaptureCanvas();
         if (!snap.dataUrl) {
-          setError(
-            snap.reason ||
-              `Could not capture a valid 3D frame for ${shortModelName}. Switch to Studio Portrait mode or wait for the 3D model to finish loading.`
-          );
-          setGenerating(false);
+          setError({
+            code: 'INVALID_INPUT',
+            message:
+              snap.reason ||
+              `Could not capture a valid 3D frame for ${shortModelName}. Switch to Studio Portrait mode or wait for the 3D model to finish loading.`,
+          });
           return;
         }
         setSnapshotPreview({ modelId: model.id, dataUrl: snap.dataUrl });
@@ -285,11 +291,19 @@ export function AiDressPreviewPanel({
           resultUrl: res.resultUrl,
         });
       } else {
-        setError(res.error || res.job.errorMessage || 'Hugging Face inference could not complete.');
+        // Keep any existing valid previewResult visible when a regeneration fails!
+        setError({
+          code: res.code,
+          message: res.error || res.job.errorMessage || 'Hugging Face inference could not complete.',
+        });
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unexpected error generating AI preview.');
+      setError({
+        code: 'UNKNOWN_INFERENCE_ERROR',
+        message: err instanceof Error ? err.message : 'Unexpected error generating AI preview.',
+      });
     } finally {
+      inFlightRef.current = false;
       setGenerating(false);
     }
   };
@@ -358,6 +372,13 @@ export function AiDressPreviewPanel({
                 <p className="text-xs text-graphite">
                   {progress?.message || 'Waiting in free Hugging Face ZeroGPU queue...'}
                 </p>
+                {(progress?.queuePosition || progress?.etaSeconds) && (
+                  <p className="text-[11px] text-stone">
+                    {progress.queuePosition ? `Queue #${progress.queuePosition}` : ''}
+                    {progress.queuePosition && progress.etaSeconds ? ' · ' : ''}
+                    {progress.etaSeconds ? `Est. wait ~${progress.etaSeconds}s` : ''}
+                  </p>
+                )}
               </div>
               <div className="h-1 w-full max-w-[240px] bg-sand overflow-hidden">
                 <div
@@ -430,14 +451,40 @@ export function AiDressPreviewPanel({
                   {compareMode ? 'Hide Comparison' : 'Compare Before / After'}
                 </button>
               </div>
+
+              {/* Preserve successful image while reporting if a later regeneration failed */}
+              {error && (
+                <div className="space-y-2 border border-amber-200 bg-amber-50/85 p-3.5 text-left text-xs">
+                  <p className="flex items-center gap-1.5 font-medium text-amber-950">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    {getTryOnErrorMeta(error.code).title}
+                  </p>
+                  <p className="leading-relaxed text-amber-900">{error.message}</p>
+                  <p className="text-[11px] text-amber-800">{getTryOnErrorMeta(error.code).hint}</p>
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <button
+                      disabled={generating}
+                      onClick={() => handleGenerate(true)}
+                      className="btn-outline py-1.5 text-[10px]"
+                    >
+                      <RefreshCw className="h-3 w-3" /> Retry Regeneration
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           ) : error ? (
             <div className="flex max-w-md flex-col items-center justify-center gap-3 border border-sand bg-porcelain p-8 text-center">
               <AlertCircle className="h-8 w-8 text-espresso" />
-              <p className="font-serif text-2xl font-light text-obsidian">Inference Notice</p>
-              <p className="text-xs leading-relaxed text-graphite">{error}</p>
+              <p className="font-serif text-2xl font-light text-obsidian">
+                {getTryOnErrorMeta(error.code).title}
+              </p>
+              <p className="text-xs leading-relaxed text-graphite">{error.message}</p>
+              <p className="text-[11px] leading-relaxed text-stone">
+                {getTryOnErrorMeta(error.code).hint}
+              </p>
               <div className="flex flex-wrap justify-center gap-2 pt-2">
-                <button onClick={() => handleGenerate(false)} className="btn-primary py-2.5">
+                <button disabled={generating} onClick={() => handleGenerate(false)} className="btn-primary py-2.5">
                   <RefreshCw className="h-3.5 w-3.5" /> Retry Preview
                 </button>
                 {sourceMode === 'canvas' && (
@@ -738,15 +785,26 @@ export function AiDressPreviewPanel({
 
             {/* Live Space Status */}
             {hfStatus && (
-              <div className="flex items-center gap-2 border border-sand-light bg-ivory px-3 py-2 text-[10px] text-graphite">
-                {hfStatus.endpointVerified && hfStatus.stage === 'RUNNING' ? (
-                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-700" />
-                ) : (
-                  <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-700" />
+              <div className="space-y-1 border border-sand-light bg-ivory px-3 py-2 text-[10px] text-graphite">
+                <div className="flex items-center gap-2">
+                  {hfStatus.endpointVerified && hfStatus.stage === 'RUNNING' && hfStatus.authenticated !== false ? (
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-700" />
+                  ) : (
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-700" />
+                  )}
+                  <span>
+                    HF Space: <strong>{hfStatus.stage}</strong> ({hfStatus.hardware})
+                  </span>
+                </div>
+                {typeof hfStatus.tokenConfigured === 'boolean' && (
+                  <p className="pl-5 text-[9px] text-stone">
+                    {hfStatus.authenticated
+                      ? `Token authenticated (${hfStatus.accountTier === 'pro' ? 'Pro' : 'Free'} tier — ZeroGPU limits apply)`
+                      : hfStatus.tokenConfigured
+                        ? 'HF_TOKEN authentication failed — verify .env'
+                        : 'Unauthenticated (shared IP limits)'}
+                  </p>
                 )}
-                <span>
-                  HF Space: <strong>{hfStatus.stage}</strong> ({hfStatus.hardware})
-                </span>
               </div>
             )}
           </div>

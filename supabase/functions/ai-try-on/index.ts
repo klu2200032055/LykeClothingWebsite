@@ -65,19 +65,34 @@ async function waitForGradioSse(eventId: string, hfToken?: string): Promise<{ pa
       ...(hfToken ? { Authorization: `Bearer ${hfToken}` } : {}),
     },
   });
+  if (!res.ok) {
+    const errTxt = await res.text().catch(() => '');
+    throw new Error(`Hugging Face SSE stream failed (HTTP ${res.status}): ${errTxt || 'Unknown error'}`);
+  }
   const text = await res.text();
-  const blocks = text.split('\n\n');
+  const blocks = text.split(/\r?\n\r?\n/);
   for (const block of blocks) {
-    if (block.includes('event: error')) {
-      const dataLine = block.split('\n').find((l) => l.startsWith('data:'));
-      throw new Error(dataLine ? dataLine.slice(5).trim() : 'Hugging Face inference error.');
-    }
-    if (block.includes('event: complete')) {
-      const dataLine = block.split('\n').find((l) => l.startsWith('data:'));
-      if (dataLine) {
-        const parsed = JSON.parse(dataLine.slice(5).trim());
-        if (parsed?.[0]) return parsed[0];
+    const lines = block.split(/\r?\n/);
+    const eventLine = lines.find((l) => l.startsWith('event:'));
+    const eventName = eventLine ? eventLine.slice(6).trim() : 'message';
+    const dataStr = lines
+      .filter((l) => l.startsWith('data:'))
+      .map((l) => l.slice(5).trimStart())
+      .join('\n')
+      .trim();
+
+    if (eventName === 'error') {
+      if (!dataStr || dataStr === 'null') {
+        throw new Error('Hugging Face returned an empty error payload (queue reset, runtime error, or ZeroGPU limit).');
       }
+      throw new Error(dataStr);
+    }
+    if (eventName === 'queue_full') {
+      throw new Error('Hugging Face ZeroGPU queue is full. Please wait and retry.');
+    }
+    if (eventName === 'complete' && dataStr) {
+      const parsed = JSON.parse(dataStr);
+      if (parsed?.[0]) return parsed[0];
     }
   }
   throw new Error('Hugging Face queue ended without returning a generated image.');
@@ -239,15 +254,27 @@ Deno.serve(async (req) => {
       }),
     });
 
-    const callJson = (await callRes.json()) as { event_id?: string };
+    const callTxt = await callRes.text().catch(() => '');
+    let callJson: { event_id?: string; error?: string; detail?: string } = {};
+    try { callJson = JSON.parse(callTxt); } catch { /* raw text */ }
     if (!callRes.ok || !callJson.event_id) {
-      throw new Error('Failed to queue job on Hugging Face Space.');
+      throw new Error(
+        callJson.error || callJson.detail || `Failed to queue job on Hugging Face Space (HTTP ${callRes.status}).`
+      );
     }
 
     const out = await waitForGradioSse(callJson.event_id, hfToken);
     const outUrl = out.path ? `${HF_HOST}/gradio_api/file=${out.path}` : out.url!;
-    const outImgRes = await fetch(outUrl);
+    const outImgRes = await fetch(outUrl, {
+      headers: hfToken ? { Authorization: `Bearer ${hfToken}` } : undefined,
+    });
+    if (!outImgRes.ok) {
+      throw new Error(`Inference finished, but downloading the generated image failed (HTTP ${outImgRes.status}).`);
+    }
     const outBytes = new Uint8Array(await outImgRes.arrayBuffer());
+    if (outBytes.byteLength === 0) {
+      throw new Error('Downloaded try-on output image was empty.');
+    }
 
     const storagePath = `${userId}/${job.id}.png`;
     await adminClient.storage

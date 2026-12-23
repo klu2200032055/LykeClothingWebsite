@@ -31,6 +31,7 @@ import {
   cropPhotoDataUrl,
   deleteCustomerPhoto,
   type GarmentPhotoType,
+  getTryOnErrorMeta,
   HF_SPACE_ENDPOINT,
   HF_SPACE_OFFICIAL_URL,
   type HfSpaceStatus,
@@ -38,6 +39,7 @@ import {
   saveTryOnConfig,
   testHuggingFaceConnection,
   type TryOnConnectionConfig,
+  type TryOnErrorCode,
   type TryOnExecutionMode,
   type TryOnProgressUpdate,
   uploadCustomerPhoto,
@@ -77,9 +79,10 @@ export function AiTryOnPage() {
   const [activeJob, setActiveJob] = useState<TryOnJob | null>(null);
   const [jobHistory, setJobHistory] = useState<TryOnJob[]>([]);
   const [progress, setProgress] = useState<TryOnProgressUpdate | null>(null);
-  const [jobError, setJobError] = useState<string | null>(null);
+  const [jobError, setJobError] = useState<{ code?: TryOnErrorCode | string; message: string } | null>(null);
   const [generating, setGenerating] = useState(false);
   const [compareSplit, setCompareSplit] = useState(50);
+  const inFlightRef = useRef(false);
 
   useEffect(() => {
     fetchProducts().then((list) => {
@@ -168,10 +171,11 @@ export function AiTryOnPage() {
   };
 
   const handleRunTryOn = async () => {
-    if (!photo || !selectedProduct) return;
+    if (!photo || !selectedProduct || inFlightRef.current) return;
+    inFlightRef.current = true;
     setGenerating(true);
     setJobError(null);
-    setProgress({ phase: 'encoding', message: 'Starting FASHN VTON 1.5 request...', percent: 8 });
+    setProgress({ phase: 'encoding', message: 'Preparing AI Try-On request...', percent: 8 });
     try {
       const croppedPerson = await cropPhotoDataUrl(photo.previewUrl, photoZoom, photoOffsetY);
       const res = await createTryOnJob({
@@ -191,17 +195,21 @@ export function AiTryOnPage() {
         onProgress: setProgress,
       });
 
-      setActiveJob(res.job);
       if (res.job.status === 'completed' && res.resultUrl) {
+        setActiveJob(res.job);
         setJobHistory((prev) => [res.job, ...prev.filter((j) => j.id !== res.job.id)]);
         showToast(`AI try-on complete for ${selectedProduct.name}.`);
       } else if (res.error) {
-        setJobError(res.error);
-        showToast('Try-on request could not complete. See details below.', 'error');
+        // Preserve any previous successful result on screen while showing the new error clearly!
+        setJobError({ code: res.code, message: res.error });
+        const meta = getTryOnErrorMeta(res.code);
+        showToast(meta.title, 'error');
       }
     } catch (err) {
-      setJobError(err instanceof Error ? err.message : 'Unexpected error submitting job.');
+      const msg = err instanceof Error ? err.message : 'Unexpected error submitting job.';
+      setJobError({ code: 'UNKNOWN_INFERENCE_ERROR', message: msg });
     } finally {
+      inFlightRef.current = false;
       setGenerating(false);
     }
   };
@@ -359,7 +367,11 @@ export function AiTryOnPage() {
                 </div>
                 {hfStatus && (
                   <p className="sm:col-span-2 lg:col-span-4 text-[11px] text-stone border-t border-sand-light pt-2.5">
-                    {hfStatus.message} Free ZeroGPU note: shared A10G queues may apply daily per-IP limits. Optional server-side <code className="bg-sand-pale px-1">HF_TOKEN</code> in <code className="bg-sand-pale px-1">.env</code> adds priority using a free Hugging Face account.
+                    {hfStatus.message}{' '}
+                    {hfStatus.authMessage && <span className="block mt-1 text-obsidian">{hfStatus.authMessage}</span>}
+                    <span className="block mt-1">
+                      Note: A free Hugging Face token does not provide unlimited ZeroGPU usage; daily GPU duration limits and shared queues still apply.
+                    </span>
                   </p>
                 )}
               </div>
@@ -678,6 +690,25 @@ export function AiTryOnPage() {
                       <Download className="h-3.5 w-3.5" /> Download Result PNG
                     </a>
                   </div>
+
+                  {/* Keep previous successful result visible if a subsequent request fails */}
+                  {jobError && (
+                    <div className="space-y-2 border border-amber-200 bg-amber-50/70 p-3.5 text-xs">
+                      <p className="flex items-center gap-1.5 font-medium text-amber-950">
+                        <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                        {getTryOnErrorMeta(jobError.code).title}
+                      </p>
+                      <p className="leading-relaxed text-amber-900">{jobError.message}</p>
+                      <p className="text-[11px] text-amber-800">{getTryOnErrorMeta(jobError.code).hint}</p>
+                      <button
+                        disabled={generating}
+                        onClick={handleRunTryOn}
+                        className="btn-outline py-1.5 text-[10px]"
+                      >
+                        <RefreshCw className="h-3 w-3" /> Retry Latest Selection
+                      </button>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="flex aspect-[4/5] flex-col items-center justify-center border border-sand-light bg-sand-pale/50 p-6 text-center space-y-4">
@@ -685,6 +716,13 @@ export function AiTryOnPage() {
                     <>
                       <Loader2 className="h-8 w-8 animate-spin text-obsidian" />
                       <p className="font-serif text-xl text-obsidian">{progress?.message || 'Processing...'}</p>
+                      {(progress?.queuePosition || progress?.etaSeconds) && (
+                        <p className="text-[11px] text-graphite">
+                          {progress.queuePosition ? `Queue #${progress.queuePosition}` : ''}
+                          {progress.queuePosition && progress.etaSeconds ? ' · ' : ''}
+                          {progress.etaSeconds ? `Est. wait ~${progress.etaSeconds}s` : ''}
+                        </p>
+                      )}
                       <div className="w-full max-w-[220px] h-1 bg-sand overflow-hidden">
                         <div className="h-full bg-obsidian transition-all duration-500" style={{ width: `${progress?.percent || 20}%` }} />
                       </div>
@@ -693,9 +731,10 @@ export function AiTryOnPage() {
                   ) : jobError ? (
                     <>
                       <AlertCircle className="h-7 w-7 text-espresso" />
-                      <p className="font-serif text-xl text-obsidian">Free GPU Queue Notice</p>
-                      <p className="text-xs leading-relaxed text-graphite">{jobError}</p>
-                      <button onClick={handleRunTryOn} className="btn-primary py-2">
+                      <p className="font-serif text-xl text-obsidian">{getTryOnErrorMeta(jobError.code).title}</p>
+                      <p className="text-xs leading-relaxed text-graphite">{jobError.message}</p>
+                      <p className="text-[11px] leading-relaxed text-stone">{getTryOnErrorMeta(jobError.code).hint}</p>
+                      <button disabled={generating} onClick={handleRunTryOn} className="btn-primary py-2">
                         <RefreshCw className="h-3.5 w-3.5" /> Retry Request
                       </button>
                     </>
