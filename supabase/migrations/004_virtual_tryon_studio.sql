@@ -1,5 +1,5 @@
 -- =============================================================================
--- LORE — Photorealistic 3D Studio, AI Virtual Try-On & Style Recommendations
+-- LYKHÉ â€” Photorealistic 3D Studio, AI Virtual Try-On & Style Recommendations
 -- Migration: 004_virtual_tryon_studio.sql
 -- =============================================================================
 

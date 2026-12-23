@@ -174,13 +174,18 @@ export interface CreateOrderInput {
   tax: number;
   total: number;
   couponCode?: string;
+  status?: OrderStatus;
+  paymentStatus?: Order['paymentStatus'];
+  paymentProvider?: string;
 }
 
 export async function createOrder(input: CreateOrderInput): Promise<Order> {
   const orderNumber = generateOrderNumber();
-  const paymentStatus: Order['paymentStatus'] = paymentConfig.publishableKeyPresent
-    ? 'awaiting_payment'
-    : 'pending_configuration';
+  const paymentProvider = input.paymentProvider || paymentConfig.provider;
+  const paymentStatus: Order['paymentStatus'] =
+    input.paymentStatus ??
+    (paymentConfig.publishableKeyPresent ? 'awaiting_payment' : 'pending_configuration');
+  const orderStatus: OrderStatus = input.status ?? 'pending_payment';
 
   const newOrder: Order = {
     id: `ord-${Date.now()}`,
@@ -188,9 +193,9 @@ export async function createOrder(input: CreateOrderInput): Promise<Order> {
     userId: input.userId,
     customerEmail: input.customerEmail,
     customerName: input.customerName,
-    status: 'pending_payment',
+    status: orderStatus,
     paymentStatus,
-    paymentProvider: paymentConfig.provider,
+    paymentProvider,
     subtotal: input.subtotal,
     discount: input.discount,
     shippingFee: input.shippingFee,
@@ -220,9 +225,9 @@ export async function createOrder(input: CreateOrderInput): Promise<Order> {
         user_id: input.userId ?? null,
         customer_email: input.customerEmail,
         customer_name: input.customerName,
-        status: 'pending_payment',
+        status: orderStatus,
         payment_status: paymentStatus,
-        payment_provider: paymentConfig.provider,
+        payment_provider: paymentProvider,
         subtotal: input.subtotal,
         discount: input.discount,
         shipping_fee: input.shippingFee,

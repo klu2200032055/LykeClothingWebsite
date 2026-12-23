@@ -1,5 +1,5 @@
 -- =============================================================================
--- LORE Architectural Ready-to-Wear — Initial PostgreSQL Schema (Supabase)
+-- LYKHÉ Architectural Ready-to-Wear â€” Initial PostgreSQL Schema (Supabase)
 -- Migration: 001_initial_schema.sql
 -- =============================================================================
 

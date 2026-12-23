@@ -1,5 +1,5 @@
 -- =============================================================================
--- LORE — Private Storage Buckets for Customer Photos, Try-On Results & 3D Assets
+-- LYKHÉ â€” Private Storage Buckets for Customer Photos, Try-On Results & 3D Assets
 -- Migration: 005_private_tryon_storage.sql
 -- =============================================================================
 

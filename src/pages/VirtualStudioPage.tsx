@@ -17,6 +17,8 @@ import { AiDressPreviewPanel, type SelectedStudioGarment } from '../components/s
 import {
   type ActiveGarmentLayer,
   type CameraViewPreset,
+  type CanvasReadinessState,
+  type CanvasSnapshotFn,
   RealHumanStage3D,
   type StudioLightingMode,
 } from '../components/three/RealHumanStage3D';
@@ -52,15 +54,25 @@ export function VirtualStudioPage() {
   const [selectedModelId, setSelectedModelId] = useState<string>(HUMAN_MODEL_REGISTRY[0].id);
   const [studioTab, setStudioTab] = useState<'glb3d' | 'ai-preview' | 'lookbook'>('glb3d');
   const [aiTargetProductId, setAiTargetProductId] = useState<string | null>(null);
-  const snapshotFnRef = useRef<(() => { dataUrl: string | null; reason?: string }) | null>(null);
+  const snapshotFnRef = useRef<CanvasSnapshotFn | null>(null);
+  const [canvasStatus, setCanvasStatus] = useState<CanvasReadinessState>({
+    phase: 'initializing',
+    modelId: HUMAN_MODEL_REGISTRY[0].id,
+    modelName: HUMAN_MODEL_REGISTRY[0].name.split('—')[0].trim(),
+    message: 'Initializing 3D Studio canvas...',
+    frameCount: 0,
+  });
 
-  const registerSnapshot = useCallback((fn: () => { dataUrl: string | null; reason?: string }) => {
+  const registerSnapshot = useCallback((fn: CanvasSnapshotFn | null) => {
     snapshotFnRef.current = fn;
   }, []);
 
-  const captureCanvas = useCallback(() => {
+  const captureCanvas: CanvasSnapshotFn = useCallback(async () => {
     if (!snapshotFnRef.current) {
-      return { dataUrl: null, reason: '3D canvas snapshot unavailable. Switch to Studio Portrait mode or open 3D Studio first.' };
+      return {
+        dataUrl: null,
+        reason: '3D Studio canvas is initializing. Wait a moment for the model to finish loading or use Studio Portrait mode.',
+      };
     }
     return snapshotFnRef.current();
   }, []);
@@ -387,133 +399,16 @@ export function VirtualStudioPage() {
               </div>
             </div>
 
-            {studioTab === 'ai-preview' ? (
-              <AiDressPreviewPanel
-                model={activeModel}
-                eligibleGarments={eligibleAiGarments}
-                activeTargetProductId={aiTargetProductId}
-                onSelectTargetProduct={setAiTargetProductId}
-                onCaptureCanvas={captureCanvas}
-                onBackTo3D={() => setStudioTab('glb3d')}
-                onAddToBag={(entry) => {
-                  const variant =
-                    entry.product.variants.find((v) => v.colorName === entry.colorName && v.size === entry.size) ||
-                    entry.product.variants.find((v) => v.stock > 0);
-                  if (variant) addItem(entry.product, variant, 1);
-                }}
-              />
-            ) : studioTab === 'lookbook' ? (
-              <div className="border border-sand bg-porcelain p-5 sm:p-7 space-y-6">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <p className="text-[10px] font-medium uppercase tracking-[0.2em] text-stone">
-                    Live Styling Canvas · {outfitItems.length} Layer(s) Selected
-                  </p>
-                  <button onClick={cycleLighting} className="inline-flex items-center gap-1.5 border border-sand px-3 py-1.5 text-[10px] uppercase tracking-[0.16em] text-obsidian hover:border-obsidian">
-                    <Sun className="h-3.5 w-3.5" /> Mood: {lightingMode}
-                  </button>
-                </div>
-
-                <div className="grid gap-5 md:grid-cols-12">
-                  {/* Editorial Model Plate */}
-                  <div className="relative aspect-[3/4] overflow-hidden border border-sand bg-sand-pale md:col-span-5">
-                    <img
-                      src={activeModel.posterImageUrl}
-                      alt={activeModel.name}
-                      className="h-full w-full object-cover object-top transition-all duration-500"
-                      style={{ filter: filterMood }}
-                    />
-                    <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-obsidian/80 to-transparent p-4 text-ivory">
-                      <p className="text-[9px] uppercase tracking-[0.2em] text-sand">Reference Model</p>
-                      <p className="font-serif text-xl">{activeModel.name}</p>
-                      <p className="text-[11px] text-sand-light">
-                        {activeModel.heightCm} cm · {activeModel.measurements.chestCm}/{activeModel.measurements.waistCm}/{activeModel.measurements.hipCm}
-                      </p>
-                    </div>
-                  </div>
-
-                  {/* Interactive Multi-Layer Outfit Flat-Lay */}
-                  <div className="grid grid-cols-2 gap-3.5 md:col-span-7 content-start">
-                    {outfitItems.length === 0 ? (
-                      <div className="col-span-2 flex min-h-[280px] flex-col items-center justify-center border border-dashed border-sand p-8 text-center">
-                        <Layers className="mb-3 h-7 w-7 text-stone-light" />
-                        <p className="font-serif text-2xl text-obsidian">Select garments on the right</p>
-                        <p className="mt-1 text-xs text-stone">Compose coats, knitwear, trousers, dresses, and bags into a complete look.</p>
-                      </div>
-                    ) : (
-                      outfitItems.map((entry) => (
-                        <div key={entry.product.id} className="group border border-sand-light bg-ivory overflow-hidden">
-                          <div className="relative aspect-[3/4] bg-sand-pale">
-                            <img
-                              src={entry.product.images.find((i) => i.colorName === entry.colorName)?.url || entry.product.images[0]?.url}
-                              alt={entry.product.name}
-                              className="h-full w-full object-cover transition-all duration-500"
-                              style={{ filter: filterMood }}
-                            />
-                            <span
-                              className="absolute bottom-2 right-2 h-4 w-4 rounded-full border border-ivory shadow"
-                              style={{ backgroundColor: entry.colorHex }}
-                              title={entry.colorName}
-                            />
-                          </div>
-                          <div className="p-3">
-                            <p className="font-serif text-base leading-tight text-obsidian">{entry.product.name}</p>
-                            <p className="mt-0.5 text-[10px] text-stone">
-                              {entry.colorName} · Size {entry.size} · {formatCurrency(entry.product.price)}
-                            </p>
-                          </div>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                </div>
-
-                {/* Working Studio Export Actions */}
-                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-sand-light pt-4">
-                  <div className="flex flex-wrap gap-2">
-                    <button onClick={handleSaveLook} disabled={outfitItems.length === 0} className="btn-outline py-2.5">
-                      <Bookmark className="h-3.5 w-3.5" /> Save Look
-                    </button>
-                    <button onClick={handleExportStyleCard} disabled={outfitItems.length === 0} className="btn-outline py-2.5">
-                      <Download className="h-3.5 w-3.5" /> Export Style Card PNG
-                    </button>
-                  </div>
-                  <button onClick={() => setStudioTab('glb3d')} className="btn-ghost text-xs">
-                    Switch to Real 3D .GLB Stage →
-                  </button>
-                </div>
-
-                {/* Saved Looks Strip */}
-                {savedLooks.length > 0 && (
-                  <div className="space-y-2 border-t border-sand-light pt-4">
-                    <p className="text-[10px] uppercase tracking-[0.2em] text-stone">Saved Studio Looks ({savedLooks.length})</p>
-                    <div className="flex gap-2.5 overflow-x-auto pb-1">
-                      {savedLooks.map((look) => (
-                        <button
-                          key={look.id}
-                          onClick={() => {
-                            const restored: typeof outfit = {};
-                            look.productIds.forEach((pid) => {
-                              const found = products.find((p) => p.id === pid);
-                              if (found) {
-                                const slot = inferLayerSlot(found);
-                                restored[slot] = { product: found, colorName: found.colors[0].name, colorHex: found.colors[0].hex, size: found.sizes[0] || 'M' };
-                              }
-                            });
-                            setOutfit(restored);
-                            showToast(`Loaded "${look.name}".`);
-                          }}
-                          className="shrink-0 border border-sand bg-ivory px-3.5 py-2 text-left text-xs hover:border-obsidian"
-                        >
-                          <p className="font-serif text-base text-obsidian">{look.name}</p>
-                          <p className="text-[10px] text-stone">{look.productIds.length} pcs · {formatCurrency(look.total)}</p>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="space-y-4">
+            <div className="relative">
+              {/* Keep RealHumanStage3D mounted across tab switches so WebGL canvas stays alive for instant Studio Capture */}
+              <div
+                className={
+                  studioTab === 'glb3d'
+                    ? 'space-y-4'
+                    : 'pointer-events-none invisible absolute inset-x-0 top-0 -z-10 h-[560px] overflow-hidden opacity-0 sm:h-[680px]'
+                }
+                aria-hidden={studioTab !== 'glb3d'}
+              >
                 <RealHumanStage3D
                   model={activeModel}
                   localModelGlbUrl={localModelGlbs[activeModel.id] || null}
@@ -521,15 +416,19 @@ export function VirtualStudioPage() {
                   cameraPreset={cameraPreset}
                   lightingMode={lightingMode}
                   autoRotate={autoRotate}
+                  paused={studioTab !== 'glb3d'}
                   onToggleAutoRotate={() => setAutoRotate((v) => !v)}
                   onChangeCameraPreset={setCameraPreset}
                   onChangeLighting={cycleLighting}
                   onUploadLocalGlb={handleUploadLocalGlb}
                   onRegisterSnapshot={registerSnapshot}
+                  onCanvasStatusChange={setCanvasStatus}
                 />
+              </div>
 
-                {/* Load GLB from Direct URL */}
-                <form onSubmit={handleLoadGlbUrl} className="flex flex-col gap-2 border border-sand bg-porcelain p-4 sm:flex-row">
+              {studioTab === 'glb3d' && (
+                /* Load GLB from Direct URL */
+                <form onSubmit={handleLoadGlbUrl} className="mt-4 flex flex-col gap-2 border border-sand bg-porcelain p-4 sm:flex-row">
                   <div className="relative flex-1">
                     <Link2 className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-stone-light" />
                     <input
@@ -543,11 +442,142 @@ export function VirtualStudioPage() {
                   <button type="submit" className="btn-primary py-2.5">Load .GLB</button>
                   <label className="inline-flex cursor-pointer items-center justify-center gap-1.5 border border-obsidian px-4 py-2.5 text-[10px] font-medium uppercase tracking-[0.18em] text-obsidian hover:bg-obsidian hover:text-ivory">
                     <FileUp className="h-3.5 w-3.5" /> Browse File
-                    <input type="file" accept=".glb,.gltf" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; if (f) handleUploadLocalGlb(f, 'model'); }} />
+                    <input type="file" accept=".glb,.gltf" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; if (f) handleUploadLocalGlb(f, 'model'); e.target.value = ''; }} />
                   </label>
                 </form>
-              </div>
-            )}
+              )}
+
+              {studioTab === 'ai-preview' && (
+                <AiDressPreviewPanel
+                  model={activeModel}
+                  eligibleGarments={eligibleAiGarments}
+                  activeTargetProductId={aiTargetProductId}
+                  onSelectTargetProduct={setAiTargetProductId}
+                  onCaptureCanvas={captureCanvas}
+                  canvasStatus={canvasStatus}
+                  cameraPreset={cameraPreset}
+                  onBackTo3D={() => setStudioTab('glb3d')}
+                  onAddToBag={(entry) => {
+                    const variant =
+                      entry.product.variants.find((v) => v.colorName === entry.colorName && v.size === entry.size) ||
+                      entry.product.variants.find((v) => v.stock > 0);
+                    if (variant) addItem(entry.product, variant, 1);
+                  }}
+                />
+              )}
+
+              {studioTab === 'lookbook' && (
+                <div className="border border-sand bg-porcelain p-5 sm:p-7 space-y-6">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <p className="text-[10px] font-medium uppercase tracking-[0.2em] text-stone">
+                      Live Styling Canvas · {outfitItems.length} Layer(s) Selected
+                    </p>
+                    <button onClick={cycleLighting} className="inline-flex items-center gap-1.5 border border-sand px-3 py-1.5 text-[10px] uppercase tracking-[0.16em] text-obsidian hover:border-obsidian">
+                      <Sun className="h-3.5 w-3.5" /> Mood: {lightingMode}
+                    </button>
+                  </div>
+
+                  <div className="grid gap-5 md:grid-cols-12">
+                    {/* Editorial Model Plate */}
+                    <div className="relative aspect-[3/4] overflow-hidden border border-sand bg-sand-pale md:col-span-5">
+                      <img
+                        src={activeModel.posterImageUrl}
+                        alt={activeModel.name}
+                        className="h-full w-full object-cover object-top transition-all duration-500"
+                        style={{ filter: filterMood }}
+                      />
+                      <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-obsidian/80 to-transparent p-4 text-ivory">
+                        <p className="text-[9px] uppercase tracking-[0.2em] text-sand">Reference Model</p>
+                        <p className="font-serif text-xl">{activeModel.name}</p>
+                        <p className="text-[11px] text-sand-light">
+                          {activeModel.heightCm} cm · {activeModel.measurements.chestCm}/{activeModel.measurements.waistCm}/{activeModel.measurements.hipCm}
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Interactive Multi-Layer Outfit Flat-Lay */}
+                    <div className="grid grid-cols-2 gap-3.5 md:col-span-7 content-start">
+                      {outfitItems.length === 0 ? (
+                        <div className="col-span-2 flex min-h-[280px] flex-col items-center justify-center border border-dashed border-sand p-8 text-center">
+                          <Layers className="mb-3 h-7 w-7 text-stone-light" />
+                          <p className="font-serif text-2xl text-obsidian">Select garments on the right</p>
+                          <p className="mt-1 text-xs text-stone">Compose coats, knitwear, trousers, dresses, and bags into a complete look.</p>
+                        </div>
+                      ) : (
+                        outfitItems.map((entry) => (
+                          <div key={entry.product.id} className="group border border-sand-light bg-ivory overflow-hidden">
+                            <div className="relative aspect-[3/4] bg-sand-pale">
+                              <img
+                                src={entry.product.images.find((i) => i.colorName === entry.colorName)?.url || entry.product.images[0]?.url}
+                                alt={entry.product.name}
+                                className="h-full w-full object-cover transition-all duration-500"
+                                style={{ filter: filterMood }}
+                              />
+                              <span
+                                className="absolute bottom-2 right-2 h-4 w-4 rounded-full border border-ivory shadow"
+                                style={{ backgroundColor: entry.colorHex }}
+                                title={entry.colorName}
+                              />
+                            </div>
+                            <div className="p-3">
+                              <p className="font-serif text-base leading-tight text-obsidian">{entry.product.name}</p>
+                              <p className="mt-0.5 text-[10px] text-stone">
+                                {entry.colorName} · Size {entry.size} · {formatCurrency(entry.product.price)}
+                              </p>
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Working Studio Export Actions */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-sand-light pt-4">
+                    <div className="flex flex-wrap gap-2">
+                      <button onClick={handleSaveLook} disabled={outfitItems.length === 0} className="btn-outline py-2.5">
+                        <Bookmark className="h-3.5 w-3.5" /> Save Look
+                      </button>
+                      <button onClick={handleExportStyleCard} disabled={outfitItems.length === 0} className="btn-outline py-2.5">
+                        <Download className="h-3.5 w-3.5" /> Export Style Card PNG
+                      </button>
+                    </div>
+                    <button onClick={() => setStudioTab('glb3d')} className="btn-ghost text-xs">
+                      Switch to Real 3D .GLB Stage →
+                    </button>
+                  </div>
+
+                  {/* Saved Looks Strip */}
+                  {savedLooks.length > 0 && (
+                    <div className="space-y-2 border-t border-sand-light pt-4">
+                      <p className="text-[10px] uppercase tracking-[0.2em] text-stone">Saved Studio Looks ({savedLooks.length})</p>
+                      <div className="flex gap-2.5 overflow-x-auto pb-1">
+                        {savedLooks.map((look) => (
+                          <button
+                            key={look.id}
+                            onClick={() => {
+                              const restored: typeof outfit = {};
+                              look.productIds.forEach((pid) => {
+                                const found = products.find((p) => p.id === pid);
+                                if (found) {
+                                  const slot = inferLayerSlot(found);
+                                  restored[slot] = { product: found, colorName: found.colors[0].name, colorHex: found.colors[0].hex, size: found.sizes[0] || 'M' };
+                                }
+                              });
+                              setOutfit(restored);
+                              showToast(`Loaded "${look.name}".`);
+                            }}
+                            className="shrink-0 border border-sand bg-ivory px-3.5 py-2 text-left text-xs hover:border-obsidian"
+                          >
+                            <p className="font-serif text-base text-obsidian">{look.name}</p>
+                            <p className="text-[10px] text-stone">{look.productIds.length} pcs · {formatCurrency(look.total)}</p>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
 
           {/* RIGHT: Outfit Summary & Garment Picker */}

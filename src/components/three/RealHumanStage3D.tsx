@@ -52,6 +52,38 @@ export interface GarmentTelemetry {
   compatibility: SkeletonCompatibilityResult;
 }
 
+export type CanvasCapturePhase =
+  | 'initializing'
+  | 'loading-model'
+  | 'rendering-frame'
+  | 'ready'
+  | 'error'
+  | 'unavailable';
+
+export interface CanvasReadinessState {
+  phase: CanvasCapturePhase;
+  modelId: string;
+  modelName: string;
+  message: string;
+  frameCount: number;
+}
+
+export interface CanvasSnapshotResult {
+  dataUrl: string | null;
+  width?: number;
+  height?: number;
+  mimeType?: 'image/jpeg';
+  reason?: string;
+}
+
+export type CanvasSnapshotFn = () => Promise<CanvasSnapshotResult>;
+
+interface StageBridgeHandle {
+  gl: THREE.WebGLRenderer;
+  scene: THREE.Scene;
+  camera: THREE.Camera;
+}
+
 interface RealHumanStage3DProps {
   model: HumanModelAsset;
   localModelGlbUrl?: string | null;
@@ -59,11 +91,14 @@ interface RealHumanStage3DProps {
   cameraPreset: CameraViewPreset;
   lightingMode: StudioLightingMode;
   autoRotate: boolean;
+  /** True when the 3D Studio tab is hidden (keeps WebGL canvas alive & ready for capture). */
+  paused?: boolean;
   onToggleAutoRotate: () => void;
   onChangeCameraPreset: (preset: CameraViewPreset) => void;
   onChangeLighting: () => void;
   onUploadLocalGlb?: (file: File, target: 'model' | 'garment') => void;
-  onRegisterSnapshot?: (captureFn: () => { dataUrl: string | null; reason?: string }) => void;
+  onRegisterSnapshot?: (captureFn: CanvasSnapshotFn | null) => void;
+  onCanvasStatusChange?: (status: CanvasReadinessState) => void;
 }
 
 const CAMERA_TARGETS: Record<CameraViewPreset, { pos: [number, number, number]; target: [number, number, number] }> = {
@@ -108,9 +143,11 @@ class GLBErrorBoundary extends React.Component<
 function CameraRig({
   preset,
   controlsRef,
+  snapImmediately = false,
 }: {
   preset: CameraViewPreset;
   controlsRef: React.RefObject<OrbitControlsImpl | null>;
+  snapImmediately?: boolean;
 }) {
   const { camera } = useThree();
   const desiredPos = useRef(new THREE.Vector3(...CAMERA_TARGETS[preset].pos));
@@ -120,16 +157,75 @@ function CameraRig({
   useEffect(() => {
     desiredPos.current.set(...CAMERA_TARGETS[preset].pos);
     desiredTarget.current.set(...CAMERA_TARGETS[preset].target);
-    animating.current = true;
-  }, [preset]);
+    if (snapImmediately && controlsRef.current) {
+      camera.position.copy(desiredPos.current);
+      controlsRef.current.target.copy(desiredTarget.current);
+      controlsRef.current.update();
+      animating.current = false;
+    } else {
+      animating.current = true;
+    }
+  }, [preset, snapImmediately, camera, controlsRef]);
 
   useFrame(() => {
     if (!animating.current || !controlsRef.current) return;
+    if (snapImmediately) {
+      camera.position.copy(desiredPos.current);
+      controlsRef.current.target.copy(desiredTarget.current);
+      controlsRef.current.update();
+      animating.current = false;
+      return;
+    }
     camera.position.lerp(desiredPos.current, 0.08);
     controlsRef.current.target.lerp(desiredTarget.current, 0.08);
     controlsRef.current.update();
     if (camera.position.distanceTo(desiredPos.current) < 0.02) {
       animating.current = false;
+    }
+  });
+
+  return null;
+}
+
+/**
+ * Exposes live R3F renderer/scene/camera refs and notifies parent after valid frames
+ * have rendered for the currently loaded human model.
+ */
+function StageCaptureBridge({
+  modelKey,
+  isModelLoaded,
+  bridgeRef,
+  onFramesReady,
+}: {
+  modelKey: string;
+  isModelLoaded: boolean;
+  bridgeRef: React.MutableRefObject<StageBridgeHandle | null>;
+  onFramesReady: (key: string, frames: number) => void;
+}) {
+  const { gl, scene, camera } = useThree();
+  const frameCountRef = useRef(0);
+  const reportedRef = useRef('');
+
+  useEffect(() => {
+    bridgeRef.current = { gl, scene, camera };
+    return () => {
+      bridgeRef.current = null;
+    };
+  }, [gl, scene, camera, bridgeRef]);
+
+  useEffect(() => {
+    frameCountRef.current = 0;
+    reportedRef.current = '';
+  }, [modelKey, isModelLoaded]);
+
+  useFrame(() => {
+    if (!isModelLoaded) return;
+    if (frameCountRef.current < 3) {
+      frameCountRef.current += 1;
+      if (frameCountRef.current >= 2 && reportedRef.current !== modelKey) {
+        reportedRef.current = modelKey;
+        onFramesReady(modelKey, frameCountRef.current);
+      }
     }
   });
 
@@ -304,87 +400,254 @@ export function RealHumanStage3D({
   cameraPreset,
   lightingMode,
   autoRotate,
+  paused = false,
   onToggleAutoRotate,
   onChangeCameraPreset,
   onChangeLighting,
   onUploadLocalGlb,
   onRegisterSnapshot,
+  onCanvasStatusChange,
 }: RealHumanStage3DProps) {
   const { supported, isMobile } = useWebGLSupport();
   const controlsRef = useRef<OrbitControlsImpl | null>(null);
   const stageWrapperRef = useRef<HTMLDivElement | null>(null);
+  const bridgeRef = useRef<StageBridgeHandle | null>(null);
+  const contextCleanupRef = useRef<(() => void) | null>(null);
   const light = LIGHTING_PRESETS[lightingMode];
 
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [humanInspection, setHumanInspection] = useState<Object3DInspection | null>(null);
+  const [contextLost, setContextLost] = useState(false);
+  const [canvasMounted, setCanvasMounted] = useState(false);
+  const [inspectedState, setInspectedState] = useState<{
+    key: string;
+    inspection: Object3DInspection;
+  } | null>(null);
+  const [readyFrameState, setReadyFrameState] = useState<{
+    key: string;
+    frames: number;
+  } | null>(null);
   const [garmentTelemetry, setGarmentTelemetry] = useState<Record<string, GarmentTelemetry>>({});
   const [playAnimation, setPlayAnimation] = useState(true);
   const [selectedClipName, setSelectedClipName] = useState('');
 
   const effectiveModelUrl = localModelGlbUrl || model.modelGlbUrl;
+  const currentModelKey = `${model.id}::${effectiveModelUrl || ''}`;
   const hasRealModel = isValidGlbUrl(effectiveModelUrl) && supported && !loadError;
+
+  const humanInspection =
+    inspectedState && inspectedState.key === currentModelKey ? inspectedState.inspection : null;
+  const isModelLoaded = Boolean(humanInspection && hasRealModel && !contextLost);
+  const framesReady = Boolean(
+    readyFrameState && readyFrameState.key === currentModelKey && readyFrameState.frames >= 2
+  );
+
+  // Refs so capture callback always reads latest synchronous state across model switches
+  const readinessRef = useRef({
+    hasRealModel: false,
+    isModelLoaded: false,
+    framesReady: false,
+    contextLost: false,
+    loadError: null as string | null,
+    currentModelKey: '',
+    modelName: '',
+    backdropHex: '#F3EFE9',
+  });
+  readinessRef.current = {
+    hasRealModel,
+    isModelLoaded,
+    framesReady,
+    contextLost,
+    loadError,
+    currentModelKey,
+    modelName: model.name.split('—')[0].trim(),
+    backdropHex: light.bg,
+  };
 
   useEffect(() => {
     setLoadError(null);
-    setHumanInspection(null);
+    setInspectedState(null);
+    setReadyFrameState(null);
     setGarmentTelemetry({});
     setSelectedClipName('');
-  }, [effectiveModelUrl]);
+  }, [currentModelKey]);
 
-  const handleHumanInspected = useCallback((info: Object3DInspection) => {
-    setHumanInspection(info);
-    if (info.animationNames.length > 0) {
-      setSelectedClipName((prev) => prev || info.animationNames[0]);
+  useEffect(() => {
+    if (!hasRealModel) {
+      setCanvasMounted(false);
     }
+  }, [hasRealModel]);
+
+  // Clean up WebGL context listeners on unmount
+  useEffect(() => {
+    return () => {
+      contextCleanupRef.current?.();
+      contextCleanupRef.current = null;
+      setCanvasMounted(false);
+    };
   }, []);
 
-  // Register a validated Three.js canvas snapshot capturer for AI Dress Preview
+  // Derive and publish explicit canvas readiness state
+  const canvasPhase: CanvasCapturePhase = !supported
+    ? 'unavailable'
+    : !isValidGlbUrl(effectiveModelUrl)
+      ? 'unavailable'
+      : loadError || contextLost
+        ? 'error'
+        : !canvasMounted
+          ? 'initializing'
+          : !isModelLoaded
+            ? 'loading-model'
+            : !framesReady
+              ? 'rendering-frame'
+              : 'ready';
+
+  const statusMessage = useMemo(() => {
+    const shortName = model.name.split('—')[0].trim();
+    switch (canvasPhase) {
+      case 'unavailable':
+        return !supported
+          ? 'WebGL is unavailable on this browser/device. Use Studio Portrait mode.'
+          : `No licensed .glb file is installed for ${shortName}. Use Studio Portrait mode.`;
+      case 'error':
+        return contextLost
+          ? 'WebGL context was temporarily lost. Waiting to restore or use Studio Portrait mode.'
+          : loadError || `Failed to load 3D model for ${shortName}.`;
+      case 'initializing':
+        return 'Initializing 3D Studio canvas...';
+      case 'loading-model':
+        return `Loading 3D model (${shortName})...`;
+      case 'rendering-frame':
+        return `Preparing studio capture (${shortName})...`;
+      case 'ready':
+        return `Ready to capture ${shortName}`;
+    }
+  }, [canvasPhase, model.name, supported, contextLost, loadError]);
+
+  useEffect(() => {
+    if (!onCanvasStatusChange) return;
+    onCanvasStatusChange({
+      phase: canvasPhase,
+      modelId: model.id,
+      modelName: model.name.split('—')[0].trim(),
+      message: statusMessage,
+      frameCount: framesReady && readyFrameState ? readyFrameState.frames : 0,
+    });
+  }, [canvasPhase, model.id, model.name, statusMessage, framesReady, readyFrameState, onCanvasStatusChange]);
+
+  const handleHumanInspected = useCallback(
+    (info: Object3DInspection) => {
+      setInspectedState({ key: currentModelKey, inspection: info });
+      if (info.animationNames.length > 0) {
+        setSelectedClipName((prev) => prev || info.animationNames[0]);
+      }
+    },
+    [currentModelKey]
+  );
+
+  const handleFramesReady = useCallback((key: string, frames: number) => {
+    setReadyFrameState({ key, frames });
+  }, []);
+
+  // Register a validated, async-safe Three.js snapshot capturer for AI Dress Preview
   useEffect(() => {
     if (!onRegisterSnapshot) return;
-    const capture = (): { dataUrl: string | null; reason?: string } => {
-      const glCanvas = stageWrapperRef.current?.querySelector('canvas');
-      if (!glCanvas || glCanvas.width < 128 || glCanvas.height < 128) {
-        return { dataUrl: null, reason: '3D canvas is not mounted yet. Wait for Elena/Julien to render or use Studio Portrait mode.' };
+
+    const capture: CanvasSnapshotFn = async () => {
+      const state = readinessRef.current;
+
+      if (state.loadError) {
+        return { dataUrl: null, reason: `3D model error: ${state.loadError}. Switch to Studio Portrait mode.` };
       }
+      if (state.contextLost) {
+        return { dataUrl: null, reason: 'WebGL context is recovering. Wait a moment or use Studio Portrait mode.' };
+      }
+      if (!state.hasRealModel) {
+        return { dataUrl: null, reason: `No licensed 3D model is available for ${state.modelName}. Use Studio Portrait mode.` };
+      }
+      if (!state.isModelLoaded) {
+        return { dataUrl: null, reason: `Still loading ${state.modelName} 3D model. Please wait a moment for Ready to capture.` };
+      }
+
+      const bridge = bridgeRef.current;
+      const glCanvas = bridge?.gl.domElement || stageWrapperRef.current?.querySelector('canvas');
+      if (!bridge || !glCanvas || glCanvas.width < 128 || glCanvas.height < 128) {
+        return { dataUrl: null, reason: 'WebGL renderer is still initializing. Wait for the model to finish rendering or use Studio Portrait mode.' };
+      }
+
       try {
-        const out = document.createElement('canvas');
-        out.width = 768;
-        out.height = 1024;
-        const ctx = out.getContext('2d');
-        if (!ctx) return { dataUrl: null, reason: 'Could not initialize snapshot canvas.' };
-
-        // Composite onto opaque warm ivory studio backdrop (never send transparent PNG)
-        ctx.fillStyle = '#F3EFE9';
-        ctx.fillRect(0, 0, out.width, out.height);
-
-        const srcRatio = glCanvas.width / glCanvas.height;
-        const dstRatio = out.width / out.height;
-        let sx = 0, sy = 0, sw = glCanvas.width, sh = glCanvas.height;
-        if (srcRatio > dstRatio) {
-          sw = glCanvas.height * dstRatio;
-          sx = (glCanvas.width - sw) / 2;
-        } else {
-          sh = glCanvas.width / dstRatio;
-          sy = (glCanvas.height - sh) / 2;
+        // Force a clean synchronous render right before reading pixels so background/model-switch captures never read a stale or empty buffer
+        bridge.gl.render(bridge.scene, bridge.camera);
+        if (!readinessRef.current.framesReady) {
+          await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+          bridge.gl.render(bridge.scene, bridge.camera);
         }
-        ctx.drawImage(glCanvas, sx, sy, sw, sh, 0, 0, out.width, out.height);
 
-        // Verify the render is not blank / uniform color
-        const sample = ctx.getImageData(256, 256, 256, 256).data;
+        const outW = 768;
+        const outH = 1024;
+        const out = document.createElement('canvas');
+        out.width = outW;
+        out.height = outH;
+        const ctx = out.getContext('2d');
+        if (!ctx) return { dataUrl: null, reason: 'Could not initialize 2D capture canvas.' };
+
+        // Composite onto opaque studio backdrop matching current lighting mode (never send transparent PNG)
+        ctx.fillStyle = state.backdropHex || '#F3EFE9';
+        ctx.fillRect(0, 0, outW, outH);
+
+        const srcW = glCanvas.width;
+        const srcH = glCanvas.height;
+        const srcRatio = srcW / srcH;
+        const dstRatio = outW / outH;
+        let sx = 0;
+        let sy = 0;
+        let sw = srcW;
+        let sh = srcH;
+        if (srcRatio > dstRatio) {
+          sw = srcH * dstRatio;
+          sx = (srcW - sw) / 2;
+        } else {
+          sh = srcW / dstRatio;
+          sy = (srcH - sh) / 2;
+        }
+        ctx.drawImage(glCanvas, sx, sy, sw, sh, 0, 0, outW, outH);
+
+        // Verify the central silhouette region actually contains rendered model pixels (not blank backdrop)
+        const sample = ctx.getImageData(192, 160, 384, 704).data;
+        const r0 = sample[0];
+        const g0 = sample[1];
+        const b0 = sample[2];
         let variance = 0;
-        const r0 = sample[0], g0 = sample[1], b0 = sample[2];
         for (let i = 0; i < sample.length; i += 64) {
           variance += Math.abs(sample[i] - r0) + Math.abs(sample[i + 1] - g0) + Math.abs(sample[i + 2] - b0);
         }
-        if (variance < 800) {
-          return { dataUrl: null, reason: 'Captured 3D frame appeared blank. Use Studio Portrait mode or wait for model textures to finish loading.' };
+        if (variance < 1200) {
+          return {
+            dataUrl: null,
+            reason: `Captured frame for ${state.modelName} appeared blank. Please wait for textures to finish rendering or use Studio Portrait mode.`,
+          };
         }
-        return { dataUrl: out.toDataURL('image/jpeg', 0.92) };
+
+        const dataUrl = out.toDataURL('image/jpeg', 0.92);
+        if (!dataUrl || !dataUrl.startsWith('data:image/jpeg;base64,') || dataUrl.length < 5000) {
+          return {
+            dataUrl: null,
+            reason: 'Encoded 3D snapshot was empty or invalid. Use Studio Portrait mode instead.',
+          };
+        }
+
+        return { dataUrl, width: outW, height: outH, mimeType: 'image/jpeg' };
       } catch {
-        return { dataUrl: null, reason: 'Browser blocked WebGL snapshot reading. Use Studio Portrait mode instead.' };
+        return {
+          dataUrl: null,
+          reason: 'Browser blocked WebGL snapshot reading. Use Studio Portrait mode instead.',
+        };
       }
     };
+
     onRegisterSnapshot(capture);
+    return () => {
+      onRegisterSnapshot(null);
+    };
   }, [onRegisterSnapshot]);
 
   const handleGarmentInspected = useCallback((tel: GarmentTelemetry) => {
@@ -533,9 +796,22 @@ export function RealHumanStage3D({
               powerPreference: 'high-performance',
             }}
             onCreated={({ gl }) => {
-              gl.domElement.addEventListener('webglcontextlost', () =>
-                setLoadError('WebGL context was lost. Try reducing browser tabs or refreshing.')
-              );
+              setCanvasMounted(true);
+              contextCleanupRef.current?.();
+              const onLost = (e: Event) => {
+                e.preventDefault();
+                setContextLost(true);
+              };
+              const onRestored = () => {
+                setContextLost(false);
+                setReadyFrameState(null);
+              };
+              gl.domElement.addEventListener('webglcontextlost', onLost, false);
+              gl.domElement.addEventListener('webglcontextrestored', onRestored, false);
+              contextCleanupRef.current = () => {
+                gl.domElement.removeEventListener('webglcontextlost', onLost, false);
+                gl.domElement.removeEventListener('webglcontextrestored', onRestored, false);
+              };
             }}
             className="h-full w-full cursor-grab active:cursor-grabbing"
           >
@@ -562,21 +838,28 @@ export function RealHumanStage3D({
                 humanUrl={effectiveModelUrl!}
                 targetHeightMeters={model.heightCm / 100}
                 garmentLayers={activeLayers}
-                playAnimation={playAnimation}
+                playAnimation={playAnimation && !paused}
                 selectedClipName={selectedClipName}
                 onHumanInspected={handleHumanInspected}
                 onGarmentInspected={handleGarmentInspected}
               />
             </Suspense>
 
+            <StageCaptureBridge
+              modelKey={currentModelKey}
+              isModelLoaded={isModelLoaded}
+              bridgeRef={bridgeRef}
+              onFramesReady={handleFramesReady}
+            />
+
             <ContactShadows position={[0, 0, 0]} opacity={light.dark ? 0.5 : 0.3} scale={5} blur={2} far={2.4} />
-            <CameraRig preset={cameraPreset} controlsRef={controlsRef} />
+            <CameraRig preset={cameraPreset} controlsRef={controlsRef} snapImmediately={paused} />
             <OrbitControls
               ref={controlsRef}
               enablePan={false}
               enableDamping
               dampingFactor={0.05}
-              autoRotate={autoRotate}
+              autoRotate={autoRotate && !paused}
               autoRotateSpeed={0.8}
               minDistance={1.1}
               maxDistance={5.5}

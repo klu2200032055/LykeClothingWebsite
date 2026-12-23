@@ -159,14 +159,23 @@ export function CartPage() {
                   Privilege Code
                 </label>
                 {coupon ? (
-                  <div className="flex items-center justify-between border border-sand bg-sand-pale px-3 py-2.5 text-xs">
-                    <div>
-                      <p className="font-medium uppercase tracking-[0.12em] text-obsidian">{coupon.code}</p>
-                      <p className="text-[11px] text-stone">{coupon.description}</p>
+                  <div className="space-y-1 border border-sand bg-sand-pale px-3 py-2.5 text-xs">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <p className="font-medium uppercase tracking-[0.12em] text-obsidian">
+                          {coupon.code} {subtotal >= coupon.minOrderAmount ? 'applied' : 'saved'}
+                        </p>
+                        <p className="text-[11px] text-stone">{coupon.description}</p>
+                      </div>
+                      <button onClick={removeCoupon} className="text-stone underline hover:text-obsidian">
+                        Remove
+                      </button>
                     </div>
-                    <button onClick={removeCoupon} className="text-stone underline hover:text-obsidian">
-                      Remove
-                    </button>
+                    {subtotal < coupon.minOrderAmount && (
+                      <p className="text-[11px] text-amber-900">
+                        Add {formatCurrency(coupon.minOrderAmount - subtotal)} more to reactivate {coupon.code}.
+                      </p>
+                    )}
                   </div>
                 ) : (
                   <form onSubmit={handleApply} className="flex gap-2">

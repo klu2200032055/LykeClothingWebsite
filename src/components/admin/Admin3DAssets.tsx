@@ -173,6 +173,7 @@ export function Admin3DAssets({
                     onChange={(e) => {
                       const f = e.target.files?.[0];
                       if (f) handleUploadHuman(m, f);
+                      e.target.value = '';
                     }}
                   />
                 </label>
@@ -231,6 +232,7 @@ export function Admin3DAssets({
                           onChange={(e) => {
                             const f = e.target.files?.[0];
                             if (f) handleUploadGarment(p, f);
+                            e.target.value = '';
                           }}
                         />
                       </label>

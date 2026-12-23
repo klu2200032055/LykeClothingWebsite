@@ -121,6 +121,17 @@ Deno.serve(async (req) => {
         .single();
       if (photo) {
         await adminClient.storage.from('customer-photos').remove([photo.storage_path]);
+        const { data: jobs } = await adminClient
+          .from('tryon_jobs')
+          .select('result_storage_path')
+          .eq('customer_photo_id', photo.id)
+          .eq('user_id', userId);
+        const resultPaths = (jobs || [])
+          .map((j) => j.result_storage_path)
+          .filter((p): p is string => Boolean(p));
+        if (resultPaths.length > 0) {
+          await adminClient.storage.from('tryon-results').remove(resultPaths);
+        }
         await adminClient.from('customer_photos').delete().eq('id', photo.id);
       }
       return new Response(JSON.stringify({ deleted: true }), {

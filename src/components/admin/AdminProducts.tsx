@@ -103,6 +103,8 @@ export function AdminProducts({ products, onChange }: AdminProductsProps) {
       onChange(next);
       setEditing(null);
       showToast('Product saved to catalog.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to save product.', 'error');
     } finally {
       setSaving(false);
     }

@@ -1,5 +1,5 @@
 -- =============================================================================
--- LORE Architectural Ready-to-Wear — Supabase Storage Bucket Setup
+-- LYKHÉ Architectural Ready-to-Wear â€” Supabase Storage Bucket Setup
 -- Migration: 003_storage_buckets.sql
 -- =============================================================================
 

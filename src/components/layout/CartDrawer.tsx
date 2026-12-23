@@ -180,13 +180,20 @@ export function CartDrawer() {
               <div className="border-t border-sand bg-ivory px-6 py-5 space-y-4">
                 {/* Coupon */}
                 {coupon ? (
-                  <div className="flex items-center justify-between border border-sand bg-sand-pale px-3 py-2 text-xs">
-                    <span className="tracking-[0.12em] uppercase text-obsidian">
-                      {coupon.code} applied
-                    </span>
-                    <button onClick={removeCoupon} className="text-stone underline hover:text-obsidian">
-                      Remove
-                    </button>
+                  <div className="space-y-1 border border-sand bg-sand-pale px-3 py-2 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="tracking-[0.12em] uppercase text-obsidian">
+                        {coupon.code} {subtotal >= coupon.minOrderAmount ? 'applied' : 'saved'}
+                      </span>
+                      <button onClick={removeCoupon} className="text-stone underline hover:text-obsidian">
+                        Remove
+                      </button>
+                    </div>
+                    {subtotal < coupon.minOrderAmount && (
+                      <p className="text-[10px] text-amber-900">
+                        Add {formatCurrency(coupon.minOrderAmount - subtotal)} more to reactivate {coupon.code}.
+                      </p>
+                    )}
                   </div>
                 ) : (
                   <form onSubmit={handleApplyCoupon} className="flex gap-2">

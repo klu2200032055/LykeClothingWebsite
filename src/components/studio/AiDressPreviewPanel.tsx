@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -24,6 +24,11 @@ import {
   testHuggingFaceConnection,
   type TryOnProgressUpdate,
 } from '../../services/tryOnService';
+import type {
+  CameraViewPreset,
+  CanvasReadinessState,
+  CanvasSnapshotFn,
+} from '../three/RealHumanStage3D';
 import type { CustomerPhoto, GarmentLayerSlot, HumanModelAsset, Product, TryOnJob } from '../../types';
 
 export interface SelectedStudioGarment {
@@ -39,7 +44,9 @@ interface AiDressPreviewPanelProps {
   eligibleGarments: SelectedStudioGarment[];
   activeTargetProductId: string | null;
   onSelectTargetProduct: (productId: string) => void;
-  onCaptureCanvas: () => { dataUrl: string | null; reason?: string };
+  onCaptureCanvas: CanvasSnapshotFn;
+  canvasStatus: CanvasReadinessState;
+  cameraPreset: CameraViewPreset;
   onBackTo3D: () => void;
   onAddToBag: (entry: SelectedStudioGarment) => void;
 }
@@ -50,6 +57,8 @@ export function AiDressPreviewPanel({
   activeTargetProductId,
   onSelectTargetProduct,
   onCaptureCanvas,
+  canvasStatus,
+  cameraPreset,
   onBackTo3D,
   onAddToBag,
 }: AiDressPreviewPanelProps) {
@@ -60,6 +69,12 @@ export function AiDressPreviewPanel({
 
   const [hfStatus, setHfStatus] = useState<HfSpaceStatus | null>(null);
   const [generating, setGenerating] = useState(false);
+  const [capturingSnapshot, setCapturingSnapshot] = useState(false);
+  const [snapshotPreview, setSnapshotPreview] = useState<{
+    modelId: string;
+    dataUrl: string;
+  } | null>(null);
+  const [snapshotError, setSnapshotError] = useState<string | null>(null);
   const [progress, setProgress] = useState<TryOnProgressUpdate | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -71,6 +86,64 @@ export function AiDressPreviewPanel({
   } | null>(null);
   const [compareMode, setCompareMode] = useState(false);
   const [compareSplit, setCompareSplit] = useState(50);
+
+  const shortModelName = model.name.split('—')[0].trim();
+  const isCanvasForCurrentModel = canvasStatus.modelId === model.id;
+  const isCanvasReady = isCanvasForCurrentModel && canvasStatus.phase === 'ready';
+  const isCanvasLoading =
+    sourceMode === 'canvas' &&
+    (!isCanvasForCurrentModel ||
+      canvasStatus.phase === 'initializing' ||
+      canvasStatus.phase === 'loading-model' ||
+      canvasStatus.phase === 'rendering-frame');
+  const isCanvasUnavailable =
+    sourceMode === 'canvas' &&
+    isCanvasForCurrentModel &&
+    (canvasStatus.phase === 'error' || canvasStatus.phase === 'unavailable');
+
+  const refreshSnapshotPreview = useCallback(async () => {
+    setCapturingSnapshot(true);
+    setSnapshotError(null);
+    const snap = await onCaptureCanvas();
+    setCapturingSnapshot(false);
+    if (snap.dataUrl) {
+      setSnapshotPreview({ modelId: model.id, dataUrl: snap.dataUrl });
+    } else {
+      setSnapshotPreview(null);
+      setSnapshotError(
+        snap.reason ||
+          `Could not capture ${shortModelName} from the 3D stage. Use Studio Portrait mode instead.`
+      );
+    }
+  }, [onCaptureCanvas, model.id, shortModelName]);
+
+  // Auto-capture a live preview frame whenever 3D Snapshot mode is active and the selected model finishes rendering
+  useEffect(() => {
+    if (sourceMode !== 'canvas') {
+      setSnapshotError(null);
+      return;
+    }
+    if (!isCanvasReady) {
+      setSnapshotPreview((prev) => (prev?.modelId === model.id ? prev : null));
+      return;
+    }
+    let cancelled = false;
+    setCapturingSnapshot(true);
+    setSnapshotError(null);
+    onCaptureCanvas().then((snap) => {
+      if (cancelled) return;
+      setCapturingSnapshot(false);
+      if (snap.dataUrl) {
+        setSnapshotPreview({ modelId: model.id, dataUrl: snap.dataUrl });
+      } else {
+        setSnapshotPreview(null);
+        setSnapshotError(snap.reason || 'Could not capture 3D frame.');
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [sourceMode, isCanvasReady, model.id, cameraPreset, onCaptureCanvas]);
 
   const targetEntry = useMemo(() => {
     if (eligibleGarments.length === 0) return null;
@@ -132,25 +205,45 @@ export function AiDressPreviewPanel({
     const runSeed = regenerate ? Math.floor(Math.random() * 99999) + 1 : seed;
     if (regenerate) setSeed(runSeed);
 
-    setProgress({ phase: 'encoding', message: `Preparing ${model.name.split('—')[0].trim()} & garment images...`, percent: 10 });
-
     try {
       let personImageUrl = model.posterImageUrl;
       let personOverride: string | undefined;
 
       if (sourceMode === 'canvas') {
-        const snap = onCaptureCanvas();
-        if (!snap.dataUrl) {
+        if (!isCanvasReady) {
           setError(
-            snap.reason ||
-              'Could not capture a valid 3D Studio frame. Switch to "Model Studio Portrait" or wait for the 3D model to finish loading.'
+            canvasStatus.phase === 'error' || canvasStatus.phase === 'unavailable'
+              ? `${canvasStatus.message}`
+              : `Still ${canvasStatus.phase === 'rendering-frame' ? 'preparing studio capture' : 'loading 3D model'} for ${shortModelName}. Wait a moment for "Ready to capture" or switch to Studio Portrait.`
           );
           setGenerating(false);
           return;
         }
+
+        setProgress({
+          phase: 'encoding',
+          message: `Preparing studio capture for ${shortModelName}...`,
+          percent: 8,
+        });
+        const snap = await onCaptureCanvas();
+        if (!snap.dataUrl) {
+          setError(
+            snap.reason ||
+              `Could not capture a valid 3D frame for ${shortModelName}. Switch to Studio Portrait mode or wait for the 3D model to finish loading.`
+          );
+          setGenerating(false);
+          return;
+        }
+        setSnapshotPreview({ modelId: model.id, dataUrl: snap.dataUrl });
         personOverride = snap.dataUrl;
         personImageUrl = snap.dataUrl;
       }
+
+      setProgress({
+        phase: 'encoding',
+        message: `Preparing AI Try-On for ${shortModelName} & ${targetEntry.product.name}...`,
+        percent: 14,
+      });
 
       // Reuse exact existing free Hugging Face FASHN VTON 1.5 service (zero duplicate API code)
       const config = loadTryOnConfig();
@@ -200,6 +293,25 @@ export function AiDressPreviewPanel({
       setGenerating(false);
     }
   };
+
+  const activeInputPreviewUrl =
+    sourceMode === 'canvas'
+      ? snapshotPreview?.modelId === model.id
+        ? snapshotPreview.dataUrl
+        : null
+      : model.posterImageUrl;
+
+  const generateButtonLabel = generating
+    ? progress?.phase === 'encoding' || progress?.phase === 'uploading'
+      ? 'Preparing AI Try-On...'
+      : 'Generating result...'
+    : sourceMode === 'canvas' && isCanvasLoading
+      ? canvasStatus.phase === 'rendering-frame'
+        ? 'Preparing studio capture...'
+        : 'Loading 3D model...'
+      : sourceMode === 'canvas' && isCanvasUnavailable
+        ? '3D Capture Unavailable'
+        : 'Generate Preview';
 
   return (
     <div className="border border-sand bg-porcelain overflow-hidden">
@@ -304,8 +416,9 @@ export function AiDressPreviewPanel({
               )}
 
               <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] uppercase tracking-[0.16em] text-stone">
-                <span>
-                  2D AI Result · Not rotatable 3D
+                <span className="inline-flex items-center gap-1.5 text-emerald-800">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  Result ready · 2D AI
                   {previewResult.job.inferenceTimeMs
                     ? ` · ${(previewResult.job.inferenceTimeMs / 1000).toFixed(1)}s`
                     : ''}
@@ -327,6 +440,17 @@ export function AiDressPreviewPanel({
                 <button onClick={() => handleGenerate(false)} className="btn-primary py-2.5">
                   <RefreshCw className="h-3.5 w-3.5" /> Retry Preview
                 </button>
+                {sourceMode === 'canvas' && (
+                  <button
+                    onClick={() => {
+                      setSourceMode('portrait');
+                      setError(null);
+                    }}
+                    className="btn-outline py-2.5"
+                  >
+                    <ImageIcon className="h-3.5 w-3.5" /> Use Studio Portrait
+                  </button>
+                )}
                 <a
                   href={HF_SPACE_OFFICIAL_URL}
                   target="_blank"
@@ -342,15 +466,57 @@ export function AiDressPreviewPanel({
               {/* Honest Side-by-Side Input Preview (Model + Selected Garment) */}
               <div className="grid w-full grid-cols-2 gap-4">
                 <div className="space-y-1.5">
-                  <div className="aspect-[3/4] overflow-hidden border border-sand bg-ivory">
-                    <img
-                      src={model.posterImageUrl}
-                      alt={model.name}
-                      className="h-full w-full object-cover object-top"
-                    />
+                  <div className="relative aspect-[3/4] overflow-hidden border border-sand bg-ivory">
+                    {activeInputPreviewUrl ? (
+                      <img
+                        src={activeInputPreviewUrl}
+                        alt={
+                          sourceMode === 'canvas'
+                            ? `${shortModelName} 3D studio snapshot`
+                            : model.name
+                        }
+                        className="h-full w-full object-cover object-top"
+                      />
+                    ) : (
+                      <div className="flex h-full flex-col items-center justify-center gap-2 p-4 text-center">
+                        {isCanvasLoading || capturingSnapshot ? (
+                          <>
+                            <Loader2 className="h-6 w-6 animate-spin text-obsidian" />
+                            <p className="text-[11px] font-medium text-obsidian">
+                              {canvasStatus.phase === 'rendering-frame' || capturingSnapshot
+                                ? 'Preparing studio capture'
+                                : 'Loading 3D model'}
+                            </p>
+                            <p className="text-[10px] text-stone">
+                              {shortModelName} is rendering in the 3D stage...
+                            </p>
+                          </>
+                        ) : (
+                          <>
+                            <AlertCircle className="h-6 w-6 text-amber-700" />
+                            <p className="text-[11px] text-obsidian">
+                              {snapshotError || canvasStatus.message}
+                            </p>
+                            <button
+                              onClick={() => setSourceMode('portrait')}
+                              className="mt-1 border border-obsidian px-3 py-1.5 text-[9px] uppercase tracking-[0.16em] text-obsidian hover:bg-obsidian hover:text-ivory"
+                            >
+                              Use Studio Portrait
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )}
+                    {sourceMode === 'canvas' && activeInputPreviewUrl && (
+                      <span className="absolute left-2 top-2 inline-flex items-center gap-1 bg-obsidian/75 px-2 py-0.5 text-[9px] uppercase tracking-[0.14em] text-ivory">
+                        <CheckCircle2 className="h-2.5 w-2.5" /> 3D Capture
+                      </span>
+                    )}
                   </div>
                   <p className="text-[10px] uppercase tracking-[0.16em] text-stone">
-                    Model: {model.name.split('—')[0].trim()}
+                    {sourceMode === 'canvas'
+                      ? `3D Capture: ${shortModelName}`
+                      : `Portrait: ${shortModelName}`}
                   </p>
                 </div>
                 <div className="space-y-1.5">
@@ -375,11 +541,32 @@ export function AiDressPreviewPanel({
 
               <div className="space-y-2">
                 <p className="font-serif text-2xl font-light text-obsidian">
-                  Ready to Generate AI Dress Preview
+                  {sourceMode === 'canvas' && isCanvasLoading
+                    ? canvasStatus.phase === 'rendering-frame'
+                      ? 'Preparing studio capture'
+                      : 'Loading 3D model'
+                    : sourceMode === 'canvas' && isCanvasUnavailable
+                      ? '3D Capture Unavailable'
+                      : 'Ready to capture & generate'}
                 </p>
                 <p className="text-xs text-graphite">
-                  Click <strong>Generate Preview</strong> to dress{' '}
-                  <strong>{model.name.split('—')[0].trim()}</strong> in the selected catalogue photograph using the free official FASHN VTON 1.5 Space.
+                  {sourceMode === 'canvas' && isCanvasLoading ? (
+                    <>
+                      Waiting for <strong>{shortModelName}</strong> to finish rendering a valid WebGL frame, or switch to{' '}
+                      <button
+                        onClick={() => setSourceMode('portrait')}
+                        className="underline underline-offset-2 text-obsidian"
+                      >
+                        Studio Portrait
+                      </button>{' '}
+                      to generate immediately.
+                    </>
+                  ) : (
+                    <>
+                      Click <strong>Generate Preview</strong> to dress{' '}
+                      <strong>{shortModelName}</strong> in the selected catalogue photograph using the free official FASHN VTON 1.5 Space.
+                    </>
+                  )}
                 </p>
               </div>
             </div>
@@ -470,11 +657,52 @@ export function AiDressPreviewPanel({
                   <Camera className="h-3 w-3" /> 3D Snapshot
                 </button>
               </div>
-              <p className="text-[10px] text-stone leading-relaxed">
-                {sourceMode === 'portrait'
-                  ? `Uses ${model.name.split('—')[0].trim()}’s dedicated high-res editorial studio portrait (recommended for best realism).`
-                  : 'Captures the live Three.js view composited on a #F3EFE9 studio backdrop. Switch back to 3D Studio first if adjusting the angle.'}
-              </p>
+              <div className="flex items-center justify-between gap-2 text-[10px] text-stone leading-relaxed">
+                <span>
+                  {sourceMode === 'portrait'
+                    ? `Uses ${shortModelName}’s dedicated editorial portrait (no 3D canvas needed).`
+                    : isCanvasReady
+                      ? `Ready to capture ${shortModelName} (${cameraPreset} view) on a matching opaque studio backdrop.`
+                      : canvasStatus.message}
+                </span>
+                {sourceMode === 'canvas' && isCanvasReady && (
+                  <button
+                    onClick={refreshSnapshotPreview}
+                    disabled={capturingSnapshot}
+                    className="shrink-0 text-obsidian underline underline-offset-2 hover:text-stone"
+                  >
+                    Refresh
+                  </button>
+                )}
+              </div>
+              {sourceMode === 'canvas' && (
+                <div
+                  className={`flex items-center gap-2 border px-2.5 py-1.5 text-[10px] ${
+                    isCanvasReady
+                      ? 'border-emerald-200 bg-emerald-50/70 text-emerald-900'
+                      : isCanvasUnavailable
+                        ? 'border-amber-200 bg-amber-50/70 text-amber-900'
+                        : 'border-sand-light bg-ivory text-graphite'
+                  }`}
+                >
+                  {isCanvasReady ? (
+                    <CheckCircle2 className="h-3 w-3 shrink-0" />
+                  ) : isCanvasUnavailable ? (
+                    <AlertCircle className="h-3 w-3 shrink-0" />
+                  ) : (
+                    <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                  )}
+                  <span className="truncate">
+                    {isCanvasReady
+                      ? 'Ready to capture'
+                      : isCanvasUnavailable
+                        ? canvasStatus.message
+                        : canvasStatus.phase === 'rendering-frame'
+                          ? 'Preparing studio capture'
+                          : 'Loading 3D model'}
+                  </span>
+                </div>
+              )}
             </div>
 
             {/* Inference Controls */}
@@ -526,17 +754,21 @@ export function AiDressPreviewPanel({
           {/* Primary Actions */}
           <div className="space-y-2.5 border-t border-sand-light pt-4">
             <button
-              disabled={!targetEntry || generating}
+              disabled={
+                !targetEntry ||
+                generating ||
+                (sourceMode === 'canvas' && (!isCanvasReady || capturingSnapshot))
+              }
               onClick={() => handleGenerate(false)}
               className="btn-primary w-full"
             >
-              {generating ? (
+              {generating || (sourceMode === 'canvas' && (isCanvasLoading || capturingSnapshot)) ? (
                 <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" /> Generating...
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" /> {generateButtonLabel}
                 </>
               ) : (
                 <>
-                  <Sparkles className="h-3.5 w-3.5" /> Generate Preview
+                  <Sparkles className="h-3.5 w-3.5" /> {generateButtonLabel}
                 </>
               )}
             </button>

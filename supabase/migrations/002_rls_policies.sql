@@ -1,5 +1,5 @@
 -- =============================================================================
--- LORE Architectural Ready-to-Wear — Row Level Security Policies
+-- LYKHÉ Architectural Ready-to-Wear â€” Row Level Security Policies
 -- Migration: 002_rls_policies.sql
 -- =============================================================================
 

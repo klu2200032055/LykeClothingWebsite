@@ -18,7 +18,7 @@ import { useToast } from '../contexts/ToastContext';
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import { isStripeConfigured, paymentConfig } from '../lib/paymentConfig';
 import { formatCurrency, formatDate } from '../lib/utils';
-import { createOrder, updateOrderStatus } from '../services/orderService';
+import { createOrder } from '../services/orderService';
 import type { Order } from '../types';
 
 type PaymentChoice = 'cod' | 'reserve' | 'stripe_card';
@@ -83,6 +83,7 @@ export function CheckoutPage() {
     if (items.length === 0) return;
     setSubmitting(true);
     try {
+      const isImmediateOrder = paymentChoice === 'cod' || paymentChoice === 'reserve';
       const order = await createOrder({
         userId: user?.id,
         customerEmail: email.trim(),
@@ -105,15 +106,15 @@ export function CheckoutPage() {
         tax,
         total: finalTotal,
         couponCode: coupon?.code,
+        status: isImmediateOrder ? 'confirmed' : 'pending_payment',
+        paymentStatus: isImmediateOrder ? 'awaiting_payment' : 'pending_configuration',
+        paymentProvider:
+          paymentChoice === 'cod'
+            ? 'cash_on_delivery'
+            : paymentChoice === 'reserve'
+              ? 'atelier_reserve'
+              : 'stripe',
       });
-
-      // Cash on Delivery & Reserve In-Store legitimately confirm without fake card charging
-      if (paymentChoice === 'cod' || paymentChoice === 'reserve') {
-        await updateOrderStatus(order.id, 'confirmed');
-        order.status = 'confirmed';
-        order.paymentProvider = paymentChoice === 'cod' ? 'cash_on_delivery' : 'atelier_reserve';
-        order.paymentStatus = 'awaiting_payment';
-      }
 
       setCompletedOrder(order);
       clearCart();

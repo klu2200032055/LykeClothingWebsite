@@ -10,9 +10,13 @@ export function AdminOrders({ orders, onRefresh }: { orders: Order[]; onRefresh:
   const { showToast } = useToast();
 
   const handleStatusChange = async (orderId: string, status: OrderStatus) => {
-    await updateOrderStatus(orderId, status);
-    showToast(`Order status updated to ${status.replace('_', ' ')}.`);
-    onRefresh();
+    try {
+      await updateOrderStatus(orderId, status);
+      showToast(`Order status updated to ${status.replace('_', ' ')}.`);
+      onRefresh();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not update order status.', 'error');
+    }
   };
 
   return (

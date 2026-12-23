@@ -51,12 +51,23 @@ export function AdminInventory({
                     </span>
                   </div>
                   <input
+                    key={`${v.id}-${v.stock}`}
                     type="number"
                     min={0}
                     defaultValue={v.stock}
                     onBlur={(e) => {
-                      const val = Number(e.target.value);
-                      if (val !== v.stock) handleUpdate(product.id, v.id, val);
+                      const raw = e.target.value.trim();
+                      if (raw === '') {
+                        e.target.value = String(v.stock);
+                        return;
+                      }
+                      const val = Number(raw);
+                      if (!Number.isFinite(val) || val < 0) {
+                        e.target.value = String(v.stock);
+                        return;
+                      }
+                      const intVal = Math.floor(val);
+                      if (intVal !== v.stock) handleUpdate(product.id, v.id, intVal);
                     }}
                     className="w-full border border-sand bg-porcelain px-2 py-1 text-xs focus:border-obsidian focus:outline-none"
                   />

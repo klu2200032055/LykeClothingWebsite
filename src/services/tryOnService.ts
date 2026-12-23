@@ -61,6 +61,18 @@ export function clearTryOnConfig(): void {
  */
 export async function testHuggingFaceConnection(): Promise<HfSpaceStatus> {
   const checkedAt = new Date().toISOString();
+  if (import.meta.env.PROD && !isSupabaseConfigured) {
+    return {
+      reachable: false,
+      stage: 'PROXY_REQUIRED',
+      hardware: 'zero-a10g',
+      endpointVerified: false,
+      endpointName: HF_SPACE_ENDPOINT,
+      checkedAt,
+      message:
+        'Vite dev proxy (/api/hf-vton) runs only during local development. For production hosting, connect Supabase and deploy supabase/functions/ai-try-on with your HF_TOKEN secret.',
+    };
+  }
   try {
     const [metaRes, infoRes] = await Promise.all([
       fetch('/api/hf-meta', { signal: AbortSignal.timeout(12000) }),
@@ -497,17 +509,31 @@ export async function createTryOnJob(params: {
   // ACTIVE FREE PROVIDER: Official Hugging Face Space Gradio API (`/try_on`)
   // =========================================================================
   if (cfg.mode === 'hf-free-space') {
+    if (import.meta.env.PROD && !isSupabaseConfigured) {
+      const msg =
+        'Local Vite proxy (/api/hf-vton) is disabled in static production builds. Deploy supabase/functions/ai-try-on with your HF_TOKEN secret for live production try-on.';
+      return { job: { ...baseJob, status: 'failed', errorMessage: msg }, error: msg, code: 'PROD_PROXY_REQUIRED' };
+    }
     const startedAt = Date.now();
     try {
       params.onProgress?.({ phase: 'encoding', message: 'Preparing your 3:4 photo and garment image...', percent: 12 });
       const personDataUrl =
         params.personDataUrlOverride || (await fileToOptimizedDataUrl(params.photo.previewUrl, 1024));
+      if (!personDataUrl || !personDataUrl.startsWith('data:image/') || personDataUrl.length < 1000) {
+        throw new Error('Model/person image was empty or invalid. Please re-capture or switch to Studio Portrait mode.');
+      }
       const garmentDataUrl = await fileToOptimizedDataUrl(params.garmentImageUrl, 1024);
+      if (!garmentDataUrl || !garmentDataUrl.startsWith('data:image/') || garmentDataUrl.length < 1000) {
+        throw new Error('Selected garment photograph could not be loaded for AI Try-On.');
+      }
 
       const [personBlob, garmentBlob] = await Promise.all([
         dataUrlToBlob(personDataUrl),
         dataUrlToBlob(garmentDataUrl),
       ]);
+      if (personBlob.size === 0 || garmentBlob.size === 0) {
+        throw new Error('Prepared image payload was empty. Please select another image or retry.');
+      }
 
       params.onProgress?.({
         phase: 'uploading',
