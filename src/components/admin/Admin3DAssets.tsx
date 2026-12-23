@@ -1,7 +1,7 @@
-import React, { useEffect, useState } from 'react';
-import { AlertCircle, CheckCircle2, FileUp, Layers } from 'lucide-react';
+import React, { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import { AlertCircle, CheckCircle2, Eye, FileUp, Layers } from 'lucide-react';
 import { useToast } from '../../contexts/ToastContext';
-import { inferLayerSlot } from '../../data/studioRegistry';
+import { inferLayerSlot, LAYER_LABELS } from '../../data/studioRegistry';
 import { validate3DModelFile } from '../../lib/glbValidator';
 import { isSupabaseConfigured } from '../../lib/supabase';
 import {
@@ -11,7 +11,11 @@ import {
   saveHumanModelUrl,
   upload3DAssetFile,
 } from '../../services/studioService';
-import type { Garment3DAsset, HumanModelAsset, Product } from '../../types';
+import type { Garment3DAsset, GarmentLayerSlot, HumanModelAsset, Product } from '../../types';
+
+const Admin3DPreviewModal = lazy(() =>
+  import('./Admin3DPreviewModal').then((m) => ({ default: m.Admin3DPreviewModal }))
+);
 
 export function Admin3DAssets({
   products,
@@ -25,6 +29,30 @@ export function Admin3DAssets({
   const [garmentAssets, setGarmentAssets] = useState<Garment3DAsset[]>([]);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [signedRequired, setSignedRequired] = useState(false);
+  const [slotOverrides, setSlotOverrides] = useState<Record<string, GarmentLayerSlot>>({});
+  const [genderOverrides, setGenderOverrides] = useState<Record<string, 'male' | 'female' | 'unisex'>>({});
+  const [colorOverrides, setColorOverrides] = useState<Record<string, string>>({});
+  const [previewTarget, setPreviewTarget] = useState<{
+    title: string;
+    subtitle?: string;
+    url: string;
+    isBlob?: boolean;
+  } | null>(null);
+
+  const mappedCount = useMemo(() => {
+    return products.filter((p) => {
+      const m = garmentAssets.find((g) => g.productId === p.id);
+      return Boolean(m?.modelGlbUrl || p.model3dUrl);
+    }).length;
+  }, [products, garmentAssets]);
+
+  const missingCount = Math.max(0, products.length - mappedCount);
+  const staticHumanCount = models.filter((m) => m.rigStandard.toLowerCase().includes('static')).length;
+
+  const closePreview = () => {
+    if (previewTarget?.isBlob) URL.revokeObjectURL(previewTarget.url);
+    setPreviewTarget(null);
+  };
 
   const reload = async () => {
     const [m, g] = await Promise.all([fetchHumanModels(), fetchGarment3DAssets()]);
@@ -43,8 +71,15 @@ export function Admin3DAssets({
       if (!check.valid) throw new Error(check.error);
 
       if (!isSupabaseConfigured) {
+        const blobUrl = URL.createObjectURL(file);
+        setPreviewTarget({
+          title: `${model.name} — Local Preview`,
+          subtitle: `${file.name} (${(file.size / 1024 / 1024).toFixed(2)} MB) · Validated glTF 2.0 (not saved to DB)`,
+          url: blobUrl,
+          isBlob: true,
+        });
         showToast(
-          `Validated ${file.name} (${(file.size / 1024 / 1024).toFixed(2)} MB glTF 2.0). Configure Supabase to persist uploads, or load it directly inside /virtual-studio.`
+          `Validated ${file.name} (${(file.size / 1024 / 1024).toFixed(2)} MB glTF 2.0). Opened local inspector — connect Supabase to persist uploads.`
         );
         return;
       }
@@ -79,8 +114,15 @@ export function Admin3DAssets({
       if (!check.valid) throw new Error(check.error);
 
       if (!isSupabaseConfigured) {
+        const blobUrl = URL.createObjectURL(file);
+        setPreviewTarget({
+          title: `${product.name} — Local Preview`,
+          subtitle: `${file.name} (${(file.size / 1024 / 1024).toFixed(2)} MB) · Validated glTF 2.0 (not saved to DB)`,
+          url: blobUrl,
+          isBlob: true,
+        });
         showToast(
-          `Validated garment ${file.name} (${(file.size / 1024 / 1024).toFixed(2)} MB glTF 2.0). Configure Supabase to save mapping permanently.`
+          `Validated garment ${file.name} (${(file.size / 1024 / 1024).toFixed(2)} MB glTF 2.0). Opened local inspector — connect Supabase to save mapping permanently.`
         );
         return;
       }
@@ -90,8 +132,10 @@ export function Admin3DAssets({
         productId: product.id,
         slug: `${product.slug}-3d`,
         name: `${product.name} (3D GLB)`,
-        targetGender: product.gender === 'men' ? 'male' : product.gender === 'women' ? 'female' : 'unisex',
-        layerSlot: inferLayerSlot(product),
+        targetGender:
+          genderOverrides[product.id] ||
+          (product.gender === 'men' ? 'male' : product.gender === 'women' ? 'female' : 'unisex'),
+        layerSlot: slotOverrides[product.id] || inferLayerSlot(product),
         modelGlbUrl: uploaded.publicUrl,
         storagePath: uploaded.storagePath,
         fileSizeBytes: uploaded.sizeBytes,
@@ -142,13 +186,33 @@ export function Admin3DAssets({
         </div>
       )}
 
+      {/* Diagnostics Summary */}
+      <div className="grid gap-3 sm:grid-cols-3">
+        <div className="border border-sand bg-porcelain p-4">
+          <p className="text-[10px] uppercase tracking-[0.18em] text-stone">Mapped 3D Garments</p>
+          <p className="mt-1 font-serif text-3xl text-obsidian">
+            {mappedCount} <span className="text-base text-stone">/ {products.length}</span>
+          </p>
+        </div>
+        <div className="border border-sand bg-porcelain p-4">
+          <p className="text-[10px] uppercase tracking-[0.18em] text-stone">Missing 3D Assets</p>
+          <p className="mt-1 font-serif text-3xl text-amber-900">{missingCount}</p>
+        </div>
+        <div className="border border-sand bg-porcelain p-4">
+          <p className="text-[10px] uppercase tracking-[0.18em] text-stone">Static Base Avatars</p>
+          <p className="mt-1 font-serif text-3xl text-obsidian">
+            {staticHumanCount} <span className="text-xs text-stone">(rig needed for fitting)</span>
+          </p>
+        </div>
+      </div>
+
       {/* Human Models */}
       <div className="space-y-3">
         <h4 className="eyebrow">Human Fashion Models ({models.length})</h4>
         <div className="grid gap-4 md:grid-cols-2">
           {models.map((m) => (
             <div key={m.id} className="flex gap-4 border border-sand bg-porcelain p-5">
-              <img src={m.posterImageUrl} alt={m.name} className="h-28 w-22 object-cover bg-sand-pale" style={{ width: 84 }} />
+              <img src={m.posterImageUrl} alt={m.name} className="h-28 object-cover bg-sand-pale" style={{ width: 84 }} />
               <div className="flex flex-1 flex-col justify-between text-xs">
                 <div>
                   <p className="font-serif text-xl text-obsidian">{m.name}</p>
@@ -163,20 +227,36 @@ export function Admin3DAssets({
                     )}
                   </p>
                 </div>
-                <label className="mt-3 inline-flex w-fit cursor-pointer items-center gap-1.5 border border-obsidian px-3 py-1.5 text-[10px] uppercase tracking-[0.16em] text-obsidian hover:bg-obsidian hover:text-ivory">
-                  <FileUp className="h-3.5 w-3.5" />
-                  {busyId === m.id ? 'Validating...' : 'Upload Validated .GLB'}
-                  <input
-                    type="file"
-                    accept=".glb,.gltf"
-                    className="hidden"
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      if (f) handleUploadHuman(m, f);
-                      e.target.value = '';
-                    }}
-                  />
-                </label>
+                <div className="mt-3 flex flex-wrap gap-2">
+                  {m.modelGlbUrl && (
+                    <button
+                      onClick={() =>
+                        setPreviewTarget({
+                          title: m.name,
+                          subtitle: `${m.rigStandard} · ${m.licenseType}`,
+                          url: m.modelGlbUrl!,
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 border border-sand px-3 py-1.5 text-[10px] uppercase tracking-[0.16em] text-obsidian hover:border-obsidian"
+                    >
+                      <Eye className="h-3.5 w-3.5" /> Preview 3D
+                    </button>
+                  )}
+                  <label className="inline-flex w-fit cursor-pointer items-center gap-1.5 border border-obsidian px-3 py-1.5 text-[10px] uppercase tracking-[0.16em] text-obsidian hover:bg-obsidian hover:text-ivory">
+                    <FileUp className="h-3.5 w-3.5" />
+                    {busyId === m.id ? 'Validating...' : 'Upload .GLB'}
+                    <input
+                      type="file"
+                      accept=".glb,.gltf"
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) handleUploadHuman(m, f);
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
+                </div>
               </div>
             </div>
           ))}
@@ -191,15 +271,19 @@ export function Admin3DAssets({
             <thead>
               <tr className="border-b border-sand bg-sand-pale/50 text-[10px] uppercase tracking-[0.18em] text-stone">
                 <th className="px-4 py-3">Product</th>
-                <th className="px-4 py-3">Layer Slot</th>
+                <th className="px-4 py-3">Category / Slot</th>
+                <th className="px-4 py-3">Target Model</th>
+                <th className="px-4 py-3">Colour Variant</th>
                 <th className="px-4 py-3">3D Asset Status</th>
-                <th className="px-4 py-3 text-right">Upload .GLB</th>
+                <th className="px-4 py-3 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-sand-light">
               {products.map((p) => {
                 const mapped = garmentAssets.find((g) => g.productId === p.id);
-                const hasUrl = Boolean(mapped?.modelGlbUrl || p.model3dUrl);
+                const assetUrl = mapped?.modelGlbUrl || p.model3dUrl || null;
+                const hasUrl = Boolean(assetUrl);
+                const defaultGender = p.gender === 'men' ? 'male' : p.gender === 'women' ? 'female' : 'unisex';
                 return (
                   <tr key={p.id}>
                     <td className="px-4 py-3">
@@ -211,7 +295,55 @@ export function Admin3DAssets({
                         </div>
                       </div>
                     </td>
-                    <td className="px-4 py-3 uppercase tracking-[0.12em] text-stone">{inferLayerSlot(p)}</td>
+                    <td className="px-4 py-3">
+                      <select
+                        value={slotOverrides[p.id] || inferLayerSlot(p)}
+                        onChange={(e) =>
+                          setSlotOverrides((prev) => ({
+                            ...prev,
+                            [p.id]: e.target.value as GarmentLayerSlot,
+                          }))
+                        }
+                        className="border border-sand bg-ivory px-2 py-1 text-[10px] uppercase tracking-[0.1em]"
+                      >
+                        {(Object.keys(LAYER_LABELS) as GarmentLayerSlot[]).map((slot) => (
+                          <option key={slot} value={slot}>
+                            {slot}
+                          </option>
+                        ))}
+                      </select>
+                    </td>
+                    <td className="px-4 py-3">
+                      <select
+                        value={genderOverrides[p.id] || defaultGender}
+                        onChange={(e) =>
+                          setGenderOverrides((prev) => ({
+                            ...prev,
+                            [p.id]: e.target.value as 'male' | 'female' | 'unisex',
+                          }))
+                        }
+                        className="border border-sand bg-ivory px-2 py-1 text-[10px] uppercase tracking-[0.1em]"
+                      >
+                        <option value="female">female (Elena)</option>
+                        <option value="male">male (Julien)</option>
+                        <option value="unisex">unisex</option>
+                      </select>
+                    </td>
+                    <td className="px-4 py-3">
+                      <select
+                        value={colorOverrides[p.id] || p.colors[0]?.name || ''}
+                        onChange={(e) =>
+                          setColorOverrides((prev) => ({ ...prev, [p.id]: e.target.value }))
+                        }
+                        className="border border-sand bg-ivory px-2 py-1 text-[10px]"
+                      >
+                        {p.colors.map((c) => (
+                          <option key={c.name} value={c.name}>
+                            {c.name} ({c.hex})
+                          </option>
+                        ))}
+                      </select>
+                    </td>
                     <td className="px-4 py-3">
                       {hasUrl ? (
                         <span className="inline-flex items-center gap-1 text-emerald-800">
@@ -222,20 +354,36 @@ export function Admin3DAssets({
                       )}
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <label className="inline-flex cursor-pointer items-center gap-1.5 border border-sand px-3 py-1.5 text-[10px] uppercase tracking-[0.14em] text-obsidian hover:border-obsidian">
-                        <FileUp className="h-3 w-3" />
-                        {busyId === p.id ? 'Validating...' : 'Select .GLB'}
-                        <input
-                          type="file"
-                          accept=".glb,.gltf"
-                          className="hidden"
-                          onChange={(e) => {
-                            const f = e.target.files?.[0];
-                            if (f) handleUploadGarment(p, f);
-                            e.target.value = '';
-                          }}
-                        />
-                      </label>
+                      <div className="inline-flex items-center gap-1.5">
+                        {assetUrl && (
+                          <button
+                            onClick={() =>
+                              setPreviewTarget({
+                                title: p.name,
+                                subtitle: `Mapped 3D Garment (${mapped ? (mapped.hasSkinWeights ? 'skinned' : 'static') : 'verify rig'})`,
+                                url: assetUrl,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 border border-sand px-2.5 py-1.5 text-[10px] uppercase tracking-[0.12em] text-obsidian hover:border-obsidian"
+                          >
+                            <Eye className="h-3 w-3" /> Preview
+                          </button>
+                        )}
+                        <label className="inline-flex cursor-pointer items-center gap-1.5 border border-sand px-3 py-1.5 text-[10px] uppercase tracking-[0.14em] text-obsidian hover:border-obsidian">
+                          <FileUp className="h-3 w-3" />
+                          {busyId === p.id ? 'Validating...' : 'Inspect / Upload'}
+                          <input
+                            type="file"
+                            accept=".glb,.gltf"
+                            className="hidden"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              if (f) handleUploadGarment(p, f);
+                              e.target.value = '';
+                            }}
+                          />
+                        </label>
+                      </div>
                     </td>
                   </tr>
                 );
@@ -244,6 +392,17 @@ export function Admin3DAssets({
           </table>
         </div>
       </div>
+
+      {previewTarget && (
+        <Suspense fallback={null}>
+          <Admin3DPreviewModal
+            title={previewTarget.title}
+            subtitle={previewTarget.subtitle}
+            url={previewTarget.url}
+            onClose={closePreview}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

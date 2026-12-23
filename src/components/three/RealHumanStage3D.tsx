@@ -34,7 +34,14 @@ import {
 import { isValidGlbUrl } from '../../services/studioService';
 import type { GarmentLayerSlot, HumanModelAsset } from '../../types';
 
-export type CameraViewPreset = 'front' | 'back' | 'side' | 'closeup' | 'three-quarter';
+export type CameraViewPreset =
+  | 'front'
+  | 'three-quarter'
+  | 'left'
+  | 'right'
+  | 'side'
+  | 'back'
+  | 'closeup';
 export type StudioLightingMode = 'daylight' | 'editorial' | 'noir';
 
 export interface ActiveGarmentLayer {
@@ -102,21 +109,56 @@ interface RealHumanStage3DProps {
 }
 
 const CAMERA_TARGETS: Record<CameraViewPreset, { pos: [number, number, number]; target: [number, number, number] }> = {
-  front: { pos: [0, 1.15, 3.25], target: [0, 0.92, 0] },
-  'three-quarter': { pos: [1.85, 1.2, 2.75], target: [0, 0.92, 0] },
-  side: { pos: [3.2, 1.12, 0.1], target: [0, 0.92, 0] },
-  back: { pos: [0, 1.15, -3.25], target: [0, 0.92, 0] },
-  closeup: { pos: [0.35, 1.48, 1.45], target: [0, 1.4, 0] },
+  front: { pos: [0, 1.06, 3.65], target: [0, 0.92, 0] },
+  'three-quarter': { pos: [2.15, 1.12, 2.95], target: [0, 0.92, 0] },
+  right: { pos: [3.6, 1.06, 0.05], target: [0, 0.92, 0] },
+  left: { pos: [-3.6, 1.06, 0.05], target: [0, 0.92, 0] },
+  side: { pos: [3.6, 1.06, 0.05], target: [0, 0.92, 0] },
+  back: { pos: [0, 1.06, -3.65], target: [0, 0.92, 0] },
+  closeup: { pos: [0.32, 1.4, 1.55], target: [0, 1.3, 0] },
 };
 
 const LIGHTING_PRESETS: Record<
   StudioLightingMode,
-  { bg: string; ambient: number; key: number; keyColor: string; fill: number; rim: number; dark: boolean; label: string }
+  { bg: string; floor: string; ambient: number; key: number; keyColor: string; fill: number; rim: number; dark: boolean; label: string }
 > = {
-  daylight: { bg: '#F3EFE9', ambient: 0.55, key: 1.65, keyColor: '#fffdf8', fill: 0.65, rim: 0.8, dark: false, label: 'Studio Daylight' },
-  editorial: { bg: '#E8DED1', ambient: 0.42, key: 1.9, keyColor: '#ffecd1', fill: 0.55, rim: 0.72, dark: false, label: 'Warm Editorial' },
-  noir: { bg: '#141312', ambient: 0.24, key: 1.85, keyColor: '#fff4e4', fill: 0.35, rim: 1.15, dark: true, label: 'Editorial Noir' },
+  daylight: { bg: '#F3EFE9', floor: '#EAE4DB', ambient: 0.55, key: 1.65, keyColor: '#fffdf8', fill: 0.65, rim: 0.8, dark: false, label: 'Studio Daylight' },
+  editorial: { bg: '#E8DED1', floor: '#DDD1C2', ambient: 0.42, key: 1.9, keyColor: '#ffecd1', fill: 0.55, rim: 0.72, dark: false, label: 'Warm Editorial' },
+  noir: { bg: '#141312', floor: '#1C1B19', ambient: 0.24, key: 1.85, keyColor: '#fff4e4', fill: 0.35, rim: 1.15, dark: true, label: 'Editorial Noir' },
 };
+
+function usePrefersReducedMotion(): boolean {
+  const [reduced, setReduced] = useState(false);
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    setReduced(mq.matches);
+    const handler = (e: MediaQueryListEvent) => setReduced(e.matches);
+    mq.addEventListener('change', handler);
+    return () => mq.removeEventListener('change', handler);
+  }, []);
+  return reduced;
+}
+
+function enhanceMaterialTextures(material: THREE.Material, maxAnisotropy: number) {
+  if (!(material instanceof THREE.MeshStandardMaterial)) return;
+  const maps = [
+    material.map,
+    material.normalMap,
+    material.roughnessMap,
+    material.metalnessMap,
+    material.aoMap,
+  ];
+  maps.forEach((tex) => {
+    if (!tex) return;
+    tex.anisotropy = Math.min(8, maxAnisotropy);
+    tex.needsUpdate = true;
+  });
+  // Preserve authored roughnessMap; only prevent plastic glare on untextured materials
+  if (material.roughness < 0.45 && !material.roughnessMap) material.roughness = 0.65;
+  if (material.envMapIntensity > 1) material.envMapIntensity = 0.75;
+  material.needsUpdate = true;
+}
 
 class GLBErrorBoundary extends React.Component<
   { children: React.ReactNode; onError: (msg: string) => void; resetKey: string },
@@ -144,42 +186,85 @@ function CameraRig({
   preset,
   controlsRef,
   snapImmediately = false,
+  cancelAnimRef,
 }: {
   preset: CameraViewPreset;
   controlsRef: React.RefObject<OrbitControlsImpl | null>;
   snapImmediately?: boolean;
+  cancelAnimRef: React.MutableRefObject<boolean>;
 }) {
   const { camera } = useThree();
-  const desiredPos = useRef(new THREE.Vector3(...CAMERA_TARGETS[preset].pos));
+  const desiredOffset = useRef(new THREE.Vector3());
   const desiredTarget = useRef(new THREE.Vector3(...CAMERA_TARGETS[preset].target));
+  const currentOffset = useRef(new THREE.Vector3());
+  const currentSph = useRef(new THREE.Spherical());
+  const desiredSph = useRef(new THREE.Spherical());
   const animating = useRef(true);
 
   useEffect(() => {
-    desiredPos.current.set(...CAMERA_TARGETS[preset].pos);
-    desiredTarget.current.set(...CAMERA_TARGETS[preset].target);
+    const t = CAMERA_TARGETS[preset].target;
+    const p = CAMERA_TARGETS[preset].pos;
+    desiredTarget.current.set(t[0], t[1], t[2]);
+    desiredOffset.current.set(p[0] - t[0], p[1] - t[1], p[2] - t[2]);
+    cancelAnimRef.current = false;
+
     if (snapImmediately && controlsRef.current) {
-      camera.position.copy(desiredPos.current);
+      camera.position.set(p[0], p[1], p[2]);
       controlsRef.current.target.copy(desiredTarget.current);
       controlsRef.current.update();
       animating.current = false;
     } else {
       animating.current = true;
     }
-  }, [preset, snapImmediately, camera, controlsRef]);
+  }, [preset, snapImmediately, camera, controlsRef, cancelAnimRef]);
 
   useFrame(() => {
-    if (!animating.current || !controlsRef.current) return;
+    if (!animating.current || cancelAnimRef.current || !controlsRef.current) {
+      if (cancelAnimRef.current) animating.current = false;
+      return;
+    }
+
     if (snapImmediately) {
-      camera.position.copy(desiredPos.current);
+      camera.position.copy(desiredTarget.current).add(desiredOffset.current);
       controlsRef.current.target.copy(desiredTarget.current);
       controlsRef.current.update();
       animating.current = false;
       return;
     }
-    camera.position.lerp(desiredPos.current, 0.08);
-    controlsRef.current.target.lerp(desiredTarget.current, 0.08);
+
+    // Orbit in SPHERICAL coordinates so Front -> Back smoothly circles around the model
+    // instead of clipping straight through the torso!
+    const tgt = controlsRef.current.target;
+    tgt.lerp(desiredTarget.current, 0.12);
+    currentOffset.current.copy(camera.position).sub(tgt);
+    currentSph.current.setFromVector3(currentOffset.current);
+    desiredSph.current.setFromVector3(desiredOffset.current);
+
+    let dTheta = desiredSph.current.theta - currentSph.current.theta;
+    while (dTheta > Math.PI) dTheta -= Math.PI * 2;
+    while (dTheta < -Math.PI) dTheta += Math.PI * 2;
+
+    currentSph.current.radius = THREE.MathUtils.lerp(
+      currentSph.current.radius,
+      desiredSph.current.radius,
+      0.12
+    );
+    currentSph.current.phi = THREE.MathUtils.lerp(
+      currentSph.current.phi,
+      desiredSph.current.phi,
+      0.12
+    );
+    currentSph.current.theta += dTheta * 0.12;
+
+    currentOffset.current.setFromSpherical(currentSph.current);
+    camera.position.copy(tgt).add(currentOffset.current);
     controlsRef.current.update();
-    if (camera.position.distanceTo(desiredPos.current) < 0.02) {
+
+    if (
+      Math.abs(dTheta) < 0.01 &&
+      Math.abs(currentSph.current.radius - desiredSph.current.radius) < 0.02 &&
+      tgt.distanceTo(desiredTarget.current) < 0.01
+    ) {
       animating.current = false;
     }
   });
@@ -244,6 +329,8 @@ function SkinnedGarmentLayer({
   onInspected: (telemetry: GarmentTelemetry) => void;
 }) {
   const { scene, animations } = useGLTF(layer.modelGlbUrl!);
+  const { gl } = useThree();
+  const maxAniso = gl.capabilities.getMaxAnisotropy();
 
   const { garmentObj, compatibility, inspection } = useMemo(() => {
     const copy = cloneSkinned(scene);
@@ -260,22 +347,27 @@ function SkinnedGarmentLayer({
         const mesh = obj as THREE.Mesh;
         mesh.castShadow = true;
         mesh.receiveShadow = true;
-        if (layer.colorHex && mesh.material instanceof THREE.MeshStandardMaterial) {
-          const mat = mesh.material.clone();
-          mat.color.set(layer.colorHex);
-          mat.needsUpdate = true;
-          mesh.material = mat;
-        }
+        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        const nextMats = mats.map((m) => {
+          if (m instanceof THREE.MeshStandardMaterial) {
+            const mat = m.clone();
+            if (layer.colorHex) mat.color.set(layer.colorHex);
+            enhanceMaterialTextures(mat, maxAniso);
+            return mat;
+          }
+          return m;
+        });
+        mesh.material = Array.isArray(mesh.material) ? nextMats : nextMats[0];
       }
     });
 
-    // Only bind skeleton when compatibility is verified (>= 70% bone match)
+    // Only bind skeleton when compatibility is verified (>= 70% or partial bone match)
     if (compat.level === 'compatible' || compat.level === 'partial') {
       rebindSkinnedGarment(copy, referenceHuman);
     }
 
     return { garmentObj: copy, compatibility: compat, inspection: info };
-  }, [scene, animations, layer.colorHex, referenceHuman, humanBoneNames]);
+  }, [scene, animations, layer.colorHex, referenceHuman, humanBoneNames, maxAniso]);
 
   useEffect(() => {
     onInspected({ productId: layer.productId, name: layer.name, inspection, compatibility });
@@ -314,6 +406,8 @@ function DressedHumanScene({
   onGarmentInspected: (telemetry: GarmentTelemetry) => void;
 }) {
   const { scene: humanScene, animations } = useGLTF(humanUrl);
+  const { gl } = useThree();
+  const maxAniso = gl.capabilities.getMaxAnisotropy();
 
   const { normalizedHuman, inspection } = useMemo(() => {
     const copy = cloneSkinned(humanScene);
@@ -322,7 +416,7 @@ function DressedHumanScene({
     const scaleFactor = size.y > 0.001 ? targetHeightMeters / size.y : 1;
     copy.scale.setScalar(scaleFactor);
     const scaledBox = new THREE.Box3().setFromObject(copy);
-      // Ensure static human model centers horizontally at X/Z=0 and stands flush at Y=0
+    // Center horizontally at X/Z=0 and stand flush at Y=0
     if (!scaledBox.isEmpty()) {
       const center = scaledBox.getCenter(new THREE.Vector3());
       copy.position.x -= center.x;
@@ -330,20 +424,14 @@ function DressedHumanScene({
       copy.position.y -= scaledBox.min.y;
     }
 
-  // Natural skin-friendly PBR roughness adjustment (prevents plastic glare)
+    // Apply anisotropic texture filtering & skin-friendly PBR tuning
     copy.traverse((obj) => {
       if ((obj as THREE.Mesh).isMesh) {
         const mesh = obj as THREE.Mesh;
         mesh.castShadow = true;
         mesh.receiveShadow = true;
         const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-        mats.forEach((m) => {
-          if (m instanceof THREE.MeshStandardMaterial) {
-            if (m.roughness < 0.45 && !m.roughnessMap) m.roughness = 0.65;
-            if (m.envMapIntensity > 1) m.envMapIntensity = 0.72;
-            m.needsUpdate = true;
-          }
-        });
+        mats.forEach((m) => enhanceMaterialTextures(m, maxAniso));
       }
     });
 
@@ -351,7 +439,7 @@ function DressedHumanScene({
       normalizedHuman: copy,
       inspection: inspectObject3D(copy, animations),
     };
-  }, [humanScene, animations, targetHeightMeters]);
+  }, [humanScene, animations, targetHeightMeters, maxAniso]);
 
   const { actions } = useAnimations(animations, normalizedHuman);
 
@@ -409,7 +497,9 @@ export function RealHumanStage3D({
   onCanvasStatusChange,
 }: RealHumanStage3DProps) {
   const { supported, isMobile } = useWebGLSupport();
+  const prefersReducedMotion = usePrefersReducedMotion();
   const controlsRef = useRef<OrbitControlsImpl | null>(null);
+  const cancelCameraAnimRef = useRef(false);
   const stageWrapperRef = useRef<HTMLDivElement | null>(null);
   const bridgeRef = useRef<StageBridgeHandle | null>(null);
   const contextCleanupRef = useRef<(() => void) | null>(null);
@@ -754,8 +844,8 @@ export function RealHumanStage3D({
             Live GLB · {model.name}
           </span>
 
-          <div className="pointer-events-auto flex items-center gap-1.5">
-            {(['front', 'three-quarter', 'side', 'back', 'closeup'] as CameraViewPreset[]).map((preset) => (
+          <div className="pointer-events-auto flex flex-wrap items-center gap-1">
+            {(['front', 'three-quarter', 'left', 'right', 'back', 'closeup'] as CameraViewPreset[]).map((preset) => (
               <button
                 key={preset}
                 onClick={() => onChangeCameraPreset(preset)}
@@ -767,7 +857,7 @@ export function RealHumanStage3D({
                       : 'border border-obsidian/10 bg-ivory/85 text-obsidian hover:bg-obsidian hover:text-ivory'
                 }`}
               >
-                {preset === 'three-quarter' ? '3/4' : preset}
+                {preset === 'three-quarter' ? '3/4' : preset === 'closeup' ? 'Detail' : preset}
               </button>
             ))}
           </div>
@@ -787,7 +877,7 @@ export function RealHumanStage3D({
           <Canvas
             shadows
             dpr={isMobile ? [1, 1.4] : [1, 2]}
-            camera={{ position: [0, 1.15, 3.25], fov: 32 }}
+            camera={{ position: [0, 1.06, 3.65], fov: 32 }}
             gl={{
               antialias: true,
               preserveDrawingBuffer: true,
@@ -852,19 +942,42 @@ export function RealHumanStage3D({
               onFramesReady={handleFramesReady}
             />
 
-            <ContactShadows position={[0, 0, 0]} opacity={light.dark ? 0.5 : 0.3} scale={5} blur={2} far={2.4} />
-            <CameraRig preset={cameraPreset} controlsRef={controlsRef} snapImmediately={paused} />
+            {/* Subtle editorial studio plinth disc for grounded luxury presentation */}
+            <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.002, 0]} receiveShadow>
+              <circleGeometry args={[1.65, 64]} />
+              <meshStandardMaterial color={light.floor} roughness={0.92} metalness={0} />
+            </mesh>
+            <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.001, 0]}>
+              <ringGeometry args={[1.63, 1.655, 64]} />
+              <meshStandardMaterial
+                color={light.dark ? '#3A3631' : '#C9BFA9'}
+                roughness={0.7}
+                metalness={0.15}
+              />
+            </mesh>
+
+            <ContactShadows position={[0, 0.001, 0]} opacity={light.dark ? 0.55 : 0.34} scale={4.2} blur={2.2} far={2.4} />
+            <CameraRig
+              preset={cameraPreset}
+              controlsRef={controlsRef}
+              snapImmediately={paused || prefersReducedMotion}
+              cancelAnimRef={cancelCameraAnimRef}
+            />
             <OrbitControls
               ref={controlsRef}
               enablePan={false}
-              enableDamping
+              enableDamping={!prefersReducedMotion}
               dampingFactor={0.05}
-              autoRotate={autoRotate && !paused}
-              autoRotateSpeed={0.8}
-              minDistance={1.1}
-              maxDistance={5.5}
-              maxPolarAngle={Math.PI * 0.49}
+              autoRotate={autoRotate && !paused && !prefersReducedMotion}
+              autoRotateSpeed={0.65}
+              minDistance={0.9}
+              maxDistance={5.2}
+              minPolarAngle={0.22}
+              maxPolarAngle={Math.PI * 0.495}
               target={[0, 0.92, 0]}
+              onStart={() => {
+                cancelCameraAnimRef.current = true;
+              }}
             />
           </Canvas>
         </GLBErrorBoundary>
@@ -947,6 +1060,11 @@ export function RealHumanStage3D({
               {humanInspection.boneCount} bones · {humanInspection.dimensionsMeters.height}m tall
             </span>
           </div>
+          {humanInspection.boneCount === 0 && (
+            <p className="border-t border-sand-light pt-2 text-[11px] leading-relaxed text-amber-900">
+              <strong>Static base scan notice:</strong> {model.name.split('—')[0].trim()} has <strong>0 bones</strong> and baked base clothing in a single mesh. You can rotate 360° and zoom cleanly, and dress {model.name.split('—')[0].trim()} in <strong>AI Dress Preview</strong>. True skeletal 3D garment swapping requires a rigged, un-dressed base avatar (CC4 / Daz / Blender) paired with matching CLO3D/Marvelous Designer garment .glb files.
+            </p>
+          )}
           {Object.values(garmentTelemetry).map((g) => (
             <div
               key={g.productId}

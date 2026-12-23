@@ -667,7 +667,15 @@ export function VirtualStudioPage() {
 
             {/* Garment Picker */}
             <div className="border border-sand bg-porcelain p-5 space-y-4">
-              <h3 className="font-serif text-2xl text-obsidian">Store Garments</h3>
+              <div className="flex items-baseline justify-between gap-2">
+                <h3 className="font-serif text-2xl text-obsidian">Store Garments</h3>
+                <span className="text-[9px] uppercase tracking-[0.14em] text-stone">
+                  {products.filter((p) => resolveProductGlbUrl(p, garmentAssets)).length}/{products.length} 3D GLB
+                </span>
+              </div>
+              <p className="text-[11px] leading-relaxed text-stone">
+                Products with a mapped <code className="bg-sand-pale px-1">.glb</code> fit directly onto the 3D stage. Other items use <strong>AI Dress Preview</strong> (2D photorealistic try-on) until rigged garment GLBs are uploaded.
+              </p>
               <div className="flex flex-wrap gap-1.5">
                 {(['all', 'outerwear', 'base_top', 'bottom', 'dress', 'footwear', 'accessory'] as const).map((cat) => (
                   <button
@@ -703,7 +711,7 @@ export function VirtualStudioPage() {
                         <p className="font-serif text-sm leading-tight text-obsidian">{product.name}</p>
                         <p className="mt-0.5 text-[11px] text-stone">{formatCurrency(product.price)}</p>
                         <p className="mt-1 text-[8px] uppercase tracking-[0.14em] text-stone-light">
-                          {resolveProductGlbUrl(product, garmentAssets) ? '3D GLB Mapped' : '3D unavailable'}
+                          {resolveProductGlbUrl(product, garmentAssets) ? '3D GLB Ready' : 'AI Preview · No 3D GLB'}
                         </p>
                       </div>
                     </button>
