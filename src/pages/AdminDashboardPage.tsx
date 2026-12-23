@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { AlertCircle, BarChart3, Boxes, Package, ShieldCheck, ShoppingBag, Users } from 'lucide-react';
+import { AlertCircle, BarChart3, Boxes, Layers, Package, ShieldCheck, ShoppingBag, Users } from 'lucide-react';
 import { Link } from 'react-router-dom';
+import { Admin3DAssets } from '../components/admin/Admin3DAssets';
 import { AdminCustomers } from '../components/admin/AdminCustomers';
 import { AdminInventory } from '../components/admin/AdminInventory';
 import { AdminOrders } from '../components/admin/AdminOrders';
@@ -13,7 +14,7 @@ import { computeAdminMetrics, fetchAllOrders } from '../services/adminService';
 import { fetchProducts } from '../services/catalogService';
 import type { AdminMetrics, Order, Product } from '../types';
 
-type AdminTab = 'overview' | 'products' | 'inventory' | 'orders' | 'customers';
+type AdminTab = 'overview' | 'products' | 'assets3d' | 'inventory' | 'orders' | 'customers';
 
 export function AdminDashboardPage() {
   useDocumentTitle('Admin Console');
@@ -54,6 +55,7 @@ export function AdminDashboardPage() {
   const tabs: { id: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
     { id: 'overview', label: 'Overview', icon: BarChart3 },
     { id: 'products', label: 'Products', icon: Package },
+    { id: 'assets3d', label: '3D Assets', icon: Layers },
     { id: 'inventory', label: 'Inventory', icon: Boxes },
     { id: 'orders', label: 'Orders', icon: ShoppingBag },
     { id: 'customers', label: 'Customers', icon: Users },
@@ -118,6 +120,7 @@ export function AdminDashboardPage() {
             }}
           />
         )}
+        {tab === 'assets3d' && <Admin3DAssets products={products} onProductsChanged={loadData} />}
         {tab === 'inventory' && (
           <AdminInventory
             products={products}

@@ -1,6 +1,6 @@
 -- =============================================================================
--- LYKHÉ Architectural Ready-to-Wear â€” Seed Data (Optional Sample Catalog)
--- Run after 001_initial_schema.sql, 002_rls_policies.sql, 003_storage_buckets.sql
+-- LYKHÉ Architectural Ready-to-Wear — Seed Data (Optional Sample Catalog)
+-- Run after 001_initial_schema.sql .. 006_3d_asset_integrity.sql
 -- =============================================================================
 
 insert into public.categories (slug, name, description, gender, image_url, sort_order)
@@ -19,6 +19,52 @@ values
   ('ATELIER150', '$150 off orders over $800', 'fixed', 150, 800, true),
   ('ARCHIVE15', '15% seasonal archive access', 'percentage', 15, 400, true)
 on conflict (code) do nothing;
+
+-- Verified CC0 1.0 local human models (public/models/humans/ASSET_CREDITS.md)
+insert into public.human_models (
+  slug, name, gender, description, model_glb_url, poster_image_url,
+  height_cm, rig_standard, polygon_count, texture_resolution,
+  license_provider, license_type, license_verified, is_active, sort_order
+)
+values
+  (
+    'elena-female-editorial',
+    'Elena — Female Model',
+    'female',
+    'Realistic adult female 3D model (Mint CC0) wearing white blouse, black tailored trousers, and flats. Static mesh (0 bones).',
+    '/models/humans/elena.glb',
+    '/images/collection-women.jpg',
+    177,
+    'static-mesh',
+    19840,
+    '3 Embedded PBR Maps (Albedo / Normal / Roughness)',
+    'Mint (mint.gg) — Realistic Young Woman',
+    'CC0 1.0 Universal (Public Domain)',
+    true,
+    true,
+    1
+  ),
+  (
+    'julien-male-editorial',
+    'Julien — Male Model',
+    'male',
+    'Realistic adult male 3D model (Mint CC0) wearing slate grey tee, blue denim jeans, and white sneakers. Static mesh (0 bones).',
+    '/models/humans/julien.glb',
+    '/images/collection-men.jpg',
+    186,
+    'static-mesh',
+    19988,
+    '3 Embedded PBR Maps (Albedo / Normal / Roughness)',
+    'Mint (mint.gg) — Realistic Young Man',
+    'CC0 1.0 Universal (Public Domain)',
+    true,
+    true,
+    2
+  )
+on conflict (slug) do update set
+  model_glb_url = excluded.model_glb_url,
+  license_verified = excluded.license_verified,
+  polygon_count = excluded.polygon_count;
 
 -- Note: To promote a registered user to admin in Supabase SQL Editor:
 -- update public.profiles set role = 'admin' where email = 'admin@yourdomain.com';

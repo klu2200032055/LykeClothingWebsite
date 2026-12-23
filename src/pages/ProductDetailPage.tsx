@@ -18,7 +18,8 @@ import { useWishlist } from '../contexts/WishlistContext';
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import { cn, formatCurrency, getDiscountPercent } from '../lib/utils';
 import { fetchProductBySlug, fetchProducts } from '../services/catalogService';
-import type { Product, ProductColor } from '../types';
+import { fetchGarment3DAssets, resolveProductGlbUrl } from '../services/studioService';
+import type { Garment3DAsset, Product, ProductColor } from '../types';
 
 const GarmentViewer3D = lazy(() =>
   import('../components/three/GarmentViewer3D').then((m) => ({ default: m.GarmentViewer3D }))
@@ -31,6 +32,7 @@ export function ProductDetailPage() {
   const { isWishlisted, toggleWishlist } = useWishlist();
 
   const [product, setProduct] = useState<Product | null>(null);
+  const [garmentAssets, setGarmentAssets] = useState<Garment3DAsset[]>([]);
   const [related, setRelated] = useState<Product[]>([]);
   const [loading, setLoading] = useState(true);
   const [viewMode, setViewMode] = useState<'gallery' | '3d'>('gallery');
@@ -47,9 +49,10 @@ export function ProductDetailPage() {
     setViewMode('gallery');
     setActiveImageIdx(0);
     setQuantity(1);
-    Promise.all([fetchProductBySlug(slug || ''), fetchProducts()])
-      .then(([found, all]) => {
+    Promise.all([fetchProductBySlug(slug || ''), fetchProducts(), fetchGarment3DAssets()])
+      .then(([found, all, assets]) => {
         setProduct(found);
+        setGarmentAssets(assets);
         if (found) {
           setSelectedColor(found.colors[0] || null);
           setSelectedSize(found.sizes[0] || '');
@@ -101,6 +104,8 @@ export function ProductDetailPage() {
   const stockCount = variant?.stock ?? 0;
   const discountPct = getDiscountPercent(product.price, product.compareAtPrice);
   const wishlisted = isWishlisted(product.id);
+  const resolvedGlbUrl = resolveProductGlbUrl(product, garmentAssets);
+  const hasReal3DAsset = Boolean(resolvedGlbUrl);
 
   const handleColorSelect = (color: ProductColor) => {
     setSelectedColor(color);
@@ -178,19 +183,26 @@ export function ProductDetailPage() {
               >
                 Editorial Gallery ({product.images.length})
               </button>
-              <button
-                onClick={() => setViewMode('3d')}
-                className={cn(
-                  'flex flex-1 items-center justify-center gap-2 py-2.5 text-[10px] font-medium uppercase tracking-[0.2em] transition-colors',
-                  viewMode === '3d' ? 'bg-obsidian text-ivory' : 'text-stone hover:text-obsidian'
-                )}
-              >
-                <Layers className="h-3.5 w-3.5" />
-                Interactive 3D View
-              </button>
+              {hasReal3DAsset ? (
+                <button
+                  onClick={() => setViewMode('3d')}
+                  className={cn(
+                    'flex flex-1 items-center justify-center gap-2 py-2.5 text-[10px] font-medium uppercase tracking-[0.2em] transition-colors',
+                    viewMode === '3d' ? 'bg-obsidian text-ivory' : 'text-stone hover:text-obsidian'
+                  )}
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  View in 3D Studio
+                </button>
+              ) : (
+                <span className="flex flex-1 items-center justify-center gap-1.5 py-2.5 text-[10px] uppercase tracking-[0.18em] text-stone-light">
+                  <Layers className="h-3.5 w-3.5" />
+                  3D asset unavailable
+                </span>
+              )}
             </div>
 
-            {viewMode === '3d' ? (
+            {viewMode === '3d' && hasReal3DAsset ? (
               <ErrorBoundary
                 fallback={
                   <img
@@ -213,7 +225,7 @@ export function ProductDetailPage() {
                     colors={product.colors}
                     selectedColorHex={activeColorHex}
                     onColorSelect={handleColorSelect}
-                    model3dUrl={product.model3dUrl}
+                    model3dUrl={resolvedGlbUrl}
                     fallbackImageUrl={product.images[activeImageIdx]?.url}
                     productSlug={product.slug}
                     productName={product.name}
@@ -397,15 +409,25 @@ export function ProductDetailPage() {
                   Buy Now
                 </button>
 
-                {/* Virtual Try-On & 3D Model Deep Links */}
+                {/* Virtual Try-On & Real 3D Asset Deep Links */}
                 <div className="grid grid-cols-2 gap-2.5 pt-1">
-                  <Link
-                    to={`/virtual-studio?product=${product.slug}`}
-                    className="flex items-center justify-center gap-1.5 border border-sand bg-sand-pale/70 py-3 text-[10px] font-medium uppercase tracking-[0.16em] text-obsidian transition-colors hover:border-obsidian"
-                  >
-                    <Layers className="h-3.5 w-3.5" />
-                    Try on 3D Model
-                  </Link>
+                  {hasReal3DAsset ? (
+                    <Link
+                      to={`/virtual-studio?product=${product.slug}`}
+                      className="flex items-center justify-center gap-1.5 border border-sand bg-sand-pale/70 py-3 text-[10px] font-medium uppercase tracking-[0.16em] text-obsidian transition-colors hover:border-obsidian"
+                    >
+                      <Layers className="h-3.5 w-3.5" />
+                      View in 3D Studio
+                    </Link>
+                  ) : (
+                    <div
+                      title="No licensed .glb garment asset is mapped to this product yet."
+                      className="flex items-center justify-center gap-1.5 border border-sand-light bg-sand-pale/40 py-3 text-[10px] uppercase tracking-[0.14em] text-stone-light"
+                    >
+                      <Layers className="h-3.5 w-3.5" />
+                      3D asset unavailable
+                    </div>
+                  )}
                   <Link
                     to={`/ai-try-on?product=${product.slug}`}
                     className="flex items-center justify-center gap-1.5 border border-sand bg-sand-pale/70 py-3 text-[10px] font-medium uppercase tracking-[0.16em] text-obsidian transition-colors hover:border-obsidian"

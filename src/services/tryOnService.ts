@@ -345,7 +345,11 @@ async function readGradioSseResult(
 }
 
 function formatFriendlyHfError(raw: string): string {
-  const lower = raw.toLowerCase();
+  const cleaned = (raw || '').trim();
+  const lower = cleaned.toLowerCase();
+  if (!cleaned || lower === 'null' || lower === 'undefined') {
+    return 'The free Hugging Face ZeroGPU Space returned an empty error (typically daily unauthenticated GPU quota reached or transient queue reset). Wait briefly and click Retry, or add a free HF_TOKEN in .env (server-side) for higher quota.';
+  }
   if (lower.includes('quota') || lower.includes('zerogpu')) {
     return 'Free Hugging Face ZeroGPU daily quota reached for your IP. Retry later or add an optional free HF_TOKEN secret on the server for higher priority.';
   }
@@ -355,7 +359,7 @@ function formatFriendlyHfError(raw: string): string {
   if (lower.includes('sleeping') || lower.includes('paused')) {
     return 'The official Hugging Face Space is currently sleeping. Open it briefly to wake it up, then retry.';
   }
-  return raw || 'Hugging Face inference returned an error.';
+  return cleaned;
 }
 
 export async function uploadCustomerPhoto(

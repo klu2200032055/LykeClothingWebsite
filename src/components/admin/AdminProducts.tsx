@@ -295,12 +295,12 @@ export function AdminProducts({ products, onChange }: AdminProductsProps) {
               </div>
               <div className="sm:col-span-2">
                 <label className="mb-1 block text-[10px] uppercase tracking-[0.18em] text-stone">
-                  Optional GLB 3D Model URL (leave blank for procedural 3D studio)
+                  Licensed 3D Garment .GLB URL (leave blank if 3D asset unavailable)
                 </label>
                 <input
                   value={editing.model3dUrl || ''}
                   onChange={(e) => setEditing({ ...editing, model3dUrl: e.target.value || null })}
-                  placeholder="https://.../garment.glb"
+                  placeholder="https://.../garment.glb (or upload via Admin → 3D Assets)"
                   className="input-boxed"
                 />
               </div>

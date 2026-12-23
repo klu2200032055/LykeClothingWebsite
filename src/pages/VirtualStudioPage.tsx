@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bookmark,
   Camera,
@@ -13,6 +13,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
+import { AiDressPreviewPanel, type SelectedStudioGarment } from '../components/studio/AiDressPreviewPanel';
 import {
   type ActiveGarmentLayer,
   type CameraViewPreset,
@@ -25,8 +26,9 @@ import { HUMAN_MODEL_REGISTRY, inferLayerSlot, LAYER_LABELS } from '../data/stud
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import { formatCurrency } from '../lib/utils';
 import { fetchProducts } from '../services/catalogService';
-import { fetchHumanModels } from '../services/studioService';
-import type { GarmentLayerSlot, HumanModelAsset, Product } from '../types';
+import { fetchGarment3DAssets, fetchHumanModels, resolveProductGlbUrl } from '../services/studioService';
+import { validate3DModelFile } from '../lib/glbValidator';
+import type { Garment3DAsset, GarmentLayerSlot, HumanModelAsset, Product } from '../types';
 
 type SavedLook = {
   id: string;
@@ -45,9 +47,23 @@ export function VirtualStudioPage() {
   const { showToast } = useToast();
 
   const [models, setModels] = useState<HumanModelAsset[]>(HUMAN_MODEL_REGISTRY);
+  const [garmentAssets, setGarmentAssets] = useState<Garment3DAsset[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [selectedModelId, setSelectedModelId] = useState<string>(HUMAN_MODEL_REGISTRY[0].id);
-  const [studioTab, setStudioTab] = useState<'lookbook' | 'glb3d'>('lookbook');
+  const [studioTab, setStudioTab] = useState<'glb3d' | 'ai-preview' | 'lookbook'>('glb3d');
+  const [aiTargetProductId, setAiTargetProductId] = useState<string | null>(null);
+  const snapshotFnRef = useRef<(() => { dataUrl: string | null; reason?: string }) | null>(null);
+
+  const registerSnapshot = useCallback((fn: () => { dataUrl: string | null; reason?: string }) => {
+    snapshotFnRef.current = fn;
+  }, []);
+
+  const captureCanvas = useCallback(() => {
+    if (!snapshotFnRef.current) {
+      return { dataUrl: null, reason: '3D canvas snapshot unavailable. Switch to Studio Portrait mode or open 3D Studio first.' };
+    }
+    return snapshotFnRef.current();
+  }, []);
   const [activeCategory, setActiveCategory] = useState<GarmentLayerSlot | 'all'>('all');
   const [outfit, setOutfit] = useState<Partial<Record<GarmentLayerSlot, { product: Product; colorName: string; colorHex: string; size: string; localGlb?: string }>>>({});
   const [cameraPreset, setCameraPreset] = useState<CameraViewPreset>('front');
@@ -65,9 +81,10 @@ export function VirtualStudioPage() {
   });
 
   useEffect(() => {
-    Promise.all([fetchHumanModels(), fetchProducts()]).then(([m, p]) => {
+    Promise.all([fetchHumanModels(), fetchProducts(), fetchGarment3DAssets()]).then(([m, p, g]) => {
       setModels(m);
       setProducts(p);
+      setGarmentAssets(g);
 
       const paramModel = searchParams.get('model');
       if (paramModel) {
@@ -123,17 +140,30 @@ export function VirtualStudioPage() {
       slot: slot as GarmentLayerSlot,
       productId: entry!.product.id,
       name: `${entry!.product.name} (${entry!.colorName})`,
-      modelGlbUrl: entry!.localGlb || entry!.product.model3dUrl || null,
+      modelGlbUrl: entry!.localGlb || resolveProductGlbUrl(entry!.product, garmentAssets),
       colorHex: entry!.colorHex,
     }));
     if (localTestGarmentGlb && list.every((l) => l.modelGlbUrl !== localTestGarmentGlb)) {
       list.push({ slot: 'outerwear', productId: 'local-glb-test', name: 'Local Garment GLB', modelGlbUrl: localTestGarmentGlb });
     }
     return list;
-  }, [outfit, localTestGarmentGlb]);
+  }, [outfit, localTestGarmentGlb, garmentAssets]);
 
   const outfitItems = Object.values(outfit).filter(Boolean) as NonNullable<typeof outfit[GarmentLayerSlot]>[];
   const outfitTotal = outfitItems.reduce((sum, item) => sum + item.product.price, 0);
+
+  // Eligible garments for FASHN VTON 1.5 (excludes bags/loafers)
+  const eligibleAiGarments: SelectedStudioGarment[] = useMemo(() => {
+    return Object.entries(outfit)
+      .filter(([, entry]) => entry && entry.product.silhouette !== 'bag' && entry.product.silhouette !== 'loafer')
+      .map(([slot, entry]) => ({
+        slot: slot as GarmentLayerSlot,
+        product: entry!.product,
+        colorName: entry!.colorName,
+        colorHex: entry!.colorHex,
+        size: entry!.size,
+      }));
+  }, [outfit]);
 
   const toggleProductOnModel = (product: Product) => {
     const slot = inferLayerSlot(product);
@@ -153,22 +183,26 @@ export function VirtualStudioPage() {
       next[slot] = { product, colorName: c.name, colorHex: c.hex, size: product.sizes[0] || 'M' };
       return next;
     });
+    if (product.silhouette !== 'bag' && product.silhouette !== 'loafer') {
+      setAiTargetProductId(product.id);
+    }
   };
 
-  const handleUploadLocalGlb = (file: File, target: 'model' | 'garment') => {
-    if (!/\.(glb|gltf)$/i.test(file.name)) {
-      showToast('Please select a .glb or .gltf 3D asset file.', 'error');
+  const handleUploadLocalGlb = async (file: File, target: 'model' | 'garment') => {
+    const check = await validate3DModelFile(file);
+    if (!check.valid) {
+      showToast(check.error || 'Invalid 3D model file.', 'error');
       return;
     }
     const url = URL.createObjectURL(file);
     if (target === 'model') {
       setLocalModelGlbs((prev) => ({ ...prev, [activeModel.id]: url }));
       setStudioTab('glb3d');
-      showToast(`Mounted "${file.name}" into the live 3D GLB Stage.`);
+      showToast(`Validated & mounted "${file.name}" (${(file.size / 1024 / 1024).toFixed(2)} MB) in 3D GLB Stage.`);
     } else {
       setLocalTestGarmentGlb(url);
       setStudioTab('glb3d');
-      showToast(`Attached garment GLB "${file.name}".`);
+      showToast(`Validated & attached garment GLB "${file.name}".`);
     }
   };
 
@@ -330,23 +364,45 @@ export function VirtualStudioPage() {
                 ))}
               </div>
 
-              <div className="flex border border-sand p-0.5 text-[10px] font-medium uppercase tracking-[0.16em]">
-                <button
-                  onClick={() => setStudioTab('lookbook')}
-                  className={`px-3 py-1.5 transition-colors ${studioTab === 'lookbook' ? 'bg-obsidian text-ivory' : 'text-stone hover:text-obsidian'}`}
-                >
-                  Lookbook Board
-                </button>
+              <div className="flex flex-wrap border border-sand p-0.5 text-[10px] font-medium uppercase tracking-[0.16em]">
                 <button
                   onClick={() => setStudioTab('glb3d')}
                   className={`px-3 py-1.5 transition-colors ${studioTab === 'glb3d' ? 'bg-obsidian text-ivory' : 'text-stone hover:text-obsidian'}`}
                 >
-                  Real 3D GLB Stage
+                  3D Studio
+                </button>
+                <button
+                  onClick={() => setStudioTab('ai-preview')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 transition-colors ${studioTab === 'ai-preview' ? 'bg-obsidian text-ivory' : 'text-stone hover:text-obsidian'}`}
+                >
+                  <Sparkles className="h-3 w-3" />
+                  AI Dress Preview
+                </button>
+                <button
+                  onClick={() => setStudioTab('lookbook')}
+                  className={`px-3 py-1.5 transition-colors ${studioTab === 'lookbook' ? 'bg-obsidian text-ivory' : 'text-stone hover:text-obsidian'}`}
+                >
+                  Lookbook
                 </button>
               </div>
             </div>
 
-            {studioTab === 'lookbook' ? (
+            {studioTab === 'ai-preview' ? (
+              <AiDressPreviewPanel
+                model={activeModel}
+                eligibleGarments={eligibleAiGarments}
+                activeTargetProductId={aiTargetProductId}
+                onSelectTargetProduct={setAiTargetProductId}
+                onCaptureCanvas={captureCanvas}
+                onBackTo3D={() => setStudioTab('glb3d')}
+                onAddToBag={(entry) => {
+                  const variant =
+                    entry.product.variants.find((v) => v.colorName === entry.colorName && v.size === entry.size) ||
+                    entry.product.variants.find((v) => v.stock > 0);
+                  if (variant) addItem(entry.product, variant, 1);
+                }}
+              />
+            ) : studioTab === 'lookbook' ? (
               <div className="border border-sand bg-porcelain p-5 sm:p-7 space-y-6">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <p className="text-[10px] font-medium uppercase tracking-[0.2em] text-stone">
@@ -469,6 +525,7 @@ export function VirtualStudioPage() {
                   onChangeCameraPreset={setCameraPreset}
                   onChangeLighting={cycleLighting}
                   onUploadLocalGlb={handleUploadLocalGlb}
+                  onRegisterSnapshot={registerSnapshot}
                 />
 
                 {/* Load GLB from Direct URL */}
@@ -518,6 +575,9 @@ export function VirtualStudioPage() {
                               <p className="text-[9px] uppercase tracking-[0.18em] text-stone">{LAYER_LABELS[slot as GarmentLayerSlot]}</p>
                               <p className="font-serif text-base text-obsidian">{entry.product.name}</p>
                               <p className="text-stone">{formatCurrency(entry.product.price)}</p>
+                              <p className="mt-0.5 text-[9px] uppercase tracking-[0.14em] text-stone">
+                                {resolveProductGlbUrl(entry.product, garmentAssets) || entry.localGlb ? '3D GLB Ready' : '3D asset unavailable'}
+                              </p>
                             </div>
                           </div>
                           <button
@@ -561,8 +621,15 @@ export function VirtualStudioPage() {
                   <button onClick={handleAddOutfitToBag} className="btn-primary w-full">
                     <ShoppingBag className="h-3.5 w-3.5" /> Add Complete Look to Bag
                   </button>
-                  <Link to={`/ai-try-on?product=${outfitItems[0].product.slug}`} className="btn-outline w-full">
-                    <Camera className="h-3.5 w-3.5" /> Try Primary Piece On My Photo
+                  <button
+                    onClick={() => setStudioTab('ai-preview')}
+                    className="btn-outline w-full"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    Preview on {activeModel.name.split('—')[0].trim()} (Free AI)
+                  </button>
+                  <Link to={`/ai-try-on?product=${outfitItems[0].product.slug}`} className="btn-ghost w-full text-[10px]">
+                    <Camera className="h-3.5 w-3.5" /> Try On My Own Photo →
                   </Link>
                 </div>
               )}
@@ -605,6 +672,9 @@ export function VirtualStudioPage() {
                       <div className="p-2.5">
                         <p className="font-serif text-sm leading-tight text-obsidian">{product.name}</p>
                         <p className="mt-0.5 text-[11px] text-stone">{formatCurrency(product.price)}</p>
+                        <p className="mt-1 text-[8px] uppercase tracking-[0.14em] text-stone-light">
+                          {resolveProductGlbUrl(product, garmentAssets) ? '3D GLB Mapped' : '3D unavailable'}
+                        </p>
                       </div>
                     </button>
                   );
