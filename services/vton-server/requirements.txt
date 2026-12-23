@@ -1,0 +1,9 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+httpx>=0.28.0
+pillow>=10.4.0
+pydantic>=2.9.0
+# Install PyTorch CUDA + fashn-vton from https://github.com/fashn-AI/fashn-vton-1.5:
+# pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+# pip install git+https://github.com/fashn-AI/fashn-vton-1.5.git
+# pip install onnxruntime-gpu

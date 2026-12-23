@@ -1,0 +1,124 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+    background-color: #FAF8F5;
+    color: #0E0E0D;
+    overflow-x: clip;
+  }
+
+  body {
+    overflow-x: clip;
+    min-height: 100vh;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: 'Cormorant Garamond', Georgia, serif;
+  }
+}
+
+@layer components {
+  .container-editorial {
+    @apply mx-auto w-full max-w-[1440px] px-5 sm:px-8 lg:px-12 xl:px-16;
+  }
+
+  .eyebrow {
+    @apply text-[10px] sm:text-[11px] font-medium uppercase tracking-[0.22em] text-stone;
+  }
+
+  .nav-link {
+    @apply relative text-[11px] font-medium uppercase tracking-[0.16em] text-obsidian transition-colors duration-300 hover:text-stone;
+  }
+
+  .nav-link::after {
+    content: '';
+    @apply absolute -bottom-1 left-0 h-px w-0 bg-obsidian transition-all duration-300 ease-luxury;
+  }
+
+  .nav-link:hover::after,
+  .nav-link[data-active='true']::after {
+    @apply w-full;
+  }
+
+  .input-minimal {
+    @apply w-full border-b border-sand bg-transparent py-3 text-sm text-obsidian placeholder:text-stone-light focus:border-obsidian focus:outline-none transition-colors duration-300;
+  }
+
+  .input-boxed {
+    @apply w-full border border-sand bg-porcelain px-4 py-3 text-sm text-obsidian placeholder:text-stone-light focus:border-obsidian focus:outline-none transition-colors duration-300;
+  }
+
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-2 bg-obsidian px-7 py-3.5 text-[11px] font-medium uppercase tracking-[0.2em] text-ivory transition-all duration-300 ease-luxury hover:bg-charcoal active:scale-[0.99] disabled:opacity-40 disabled:pointer-events-none;
+  }
+
+  .btn-outline {
+    @apply inline-flex items-center justify-center gap-2 border border-obsidian bg-transparent px-7 py-3.5 text-[11px] font-medium uppercase tracking-[0.2em] text-obsidian transition-all duration-300 ease-luxury hover:bg-obsidian hover:text-ivory active:scale-[0.99] disabled:opacity-40 disabled:pointer-events-none;
+  }
+
+  .btn-ghost {
+    @apply inline-flex items-center justify-center gap-2 px-4 py-2 text-[11px] font-medium uppercase tracking-[0.18em] text-obsidian transition-colors duration-300 hover:text-stone;
+  }
+}
+
+/* Marquee animation for announcement bar / editorial strip */
+@keyframes lore-marquee {
+  0% { transform: translateX(0%); }
+  100% { transform: translateX(-50%); }
+}
+
+.animate-marquee {
+  display: flex;
+  width: max-content;
+  animation: lore-marquee 32s linear infinite;
+}
+
+.animate-marquee:hover {
+  animation-play-state: paused;
+}
+
+/* Subtle luxury scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #FAF8F5;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #C7BEB0;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #7A756C;
+}
+
+/* Respect reduced motion globally */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .animate-marquee {
+    animation: none;
+  }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Hide scrollbar for clean horizontal carousels */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
